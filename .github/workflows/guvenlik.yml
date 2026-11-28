@@ -1,4 +1,6 @@
 # Security guard: secret leaks, real-order code, forbidden files, risky workflow patterns. No network, ~15 seconds.
+# Alarm: a GitHub issue that mentions the owner (push notification in the GitHub app, no set-up needed);
+# Telegram too when the METYU_TG_* secrets exist. The issue closes itself when main is clean again.
 # Runs on every push and pull request (current files), and once a week (Monday 06:20 Istanbul) over the whole git history.
 name: Güvenlik muhafızı
 on:
@@ -9,6 +11,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  issues: write
 concurrency:
   group: guvenlik-${{ github.ref }}
   cancel-in-progress: true
@@ -38,3 +41,23 @@ jobs:
           DEPO: ${{ github.repository }}
         run: |
           printf '🛡️ Güvenlik muhafızı alarmı: %s\n\n%s\n\n%s\n' "$DEPO" "$(head -c 3000 /tmp/guvenlik.txt 2>/dev/null)" "$ADRES" | node kontrol/telegram.mjs
+      - name: GitHub alarmı
+        if: failure() && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ADRES: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DAL: ${{ github.ref_name }}
+          SAHIP: ${{ github.repository_owner }}
+        run: |
+          body=$(printf '@%s güvenlik muhafızı sorun buldu (dal: %s).\n\n```\n%s\n```\n\n%s\n\nmain temizlenince bu kayıt kendiliğinden kapanır.' "$SAHIP" "$DAL" "$(head -c 3000 /tmp/guvenlik.txt 2>/dev/null)" "$ADRES")
+          n=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search 'in:title "Güvenlik alarmı"' --json number -q '.[0].number')
+          if [ -n "$n" ]; then gh issue comment "$n" -R "$GITHUB_REPOSITORY" --body "$body"
+          else gh issue create -R "$GITHUB_REPOSITORY" --title "🛡️ Güvenlik alarmı" --body "$body"; fi
+      - name: Alarmı kapat
+        if: success() && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for n in $(gh issue list -R "$GITHUB_REPOSITORY" --state open --search 'in:title "Güvenlik alarmı"' --json number -q '.[].number'); do
+            gh issue close "$n" -R "$GITHUB_REPOSITORY" --comment "✅ main yeniden temiz."
+          done
