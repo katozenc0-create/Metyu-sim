@@ -5,3 +5,7 @@ metyu-trades.csv
 metyu-telegram.json
 metyu.lock
 raporlar/
+.env
+.env*
+*.pem
+*.key
