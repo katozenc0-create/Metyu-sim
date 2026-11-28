@@ -61,6 +61,8 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          METYU_TG_TOKEN: ${{ secrets.METYU_TG_TOKEN }}
+          METYU_TG_CHAT: ${{ secrets.METYU_TG_CHAT }}
         run: node kontrol/saglik.mjs
   calis:
     needs: kontrol
@@ -96,6 +98,9 @@ jobs:
             echo "Önceki durum yok; yeni sanal portföy başlayacak."
           fi
       - name: Programı çalıştır (5,5 saat, 30 dakikada bir ara kayıt)
+        env:
+          TG_T: ${{ secrets.METYU_TG_TOKEN }}
+          TG_C: ${{ secrets.METYU_TG_CHAT }}
         run: |
           export METYU_DATA_DIR="$PWD/data"
           REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
@@ -121,7 +126,7 @@ jobs:
             if [ $DK -eq 5 ] || [ $((DK % 30)) -eq 0 ]; then
               anlik; yayinla
               # Sağlık kontrolü çalışan işin içinden de yapılır: GitHub zamanlayıcısı hiç tetiklemese bile kurallar denetlenir.
-              node kontrol/saglik.mjs --dosya data/durum.json --kayit || true
+              METYU_TG_TOKEN="$TG_T" METYU_TG_CHAT="$TG_C" node kontrol/saglik.mjs --dosya data/durum.json --kayit || true
             fi
           done
           anlik

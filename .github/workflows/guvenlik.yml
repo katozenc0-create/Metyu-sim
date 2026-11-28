@@ -28,4 +28,13 @@ jobs:
         shell: bash
         env:
           OLAY: ${{ github.event_name }}
-        run: node test/guvenlik.mjs $([ "$OLAY" = schedule ] && echo --gecmis) | tee -a "$GITHUB_STEP_SUMMARY"
+        run: node test/guvenlik.mjs $([ "$OLAY" = schedule ] && echo --gecmis) | tee /tmp/guvenlik.txt | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Telegram alarmı
+        if: failure() && github.event_name != 'pull_request'
+        env:
+          METYU_TG_TOKEN: ${{ secrets.METYU_TG_TOKEN }}
+          METYU_TG_CHAT: ${{ secrets.METYU_TG_CHAT }}
+          ADRES: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DEPO: ${{ github.repository }}
+        run: |
+          printf '🛡️ Güvenlik muhafızı alarmı: %s\n\n%s\n\n%s\n' "$DEPO" "$(head -c 3000 /tmp/guvenlik.txt 2>/dev/null)" "$ADRES" | node kontrol/telegram.mjs

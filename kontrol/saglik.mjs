@@ -3,6 +3,7 @@
 // set of problems changes, closed when everything is fine again. GitHub notifies the repository owner of each step.
 // Run by the "kontrol" job (scheduler or an outside trigger) and every 30 minutes from inside the running job. Offline: node kontrol/saglik.mjs --dosya durum.json  (prints only).
 import fs from 'node:fs';
+import { sendTelegram } from './telegram.mjs';
 const arg = (k) => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : null; };
 const repo = process.env.GITHUB_REPOSITORY, token = process.env.GH_TOKEN, file = arg('--dosya');
 const TITLE = 'metyu sağlık uyarısı';
@@ -44,12 +45,18 @@ if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split(/[\\/]/).p
   const open = (await (await api('/repos/' + repo + '/issues?state=open&per_page=50')).json()).filter((i) => i.title === TITLE && !i.pull_request)[0];
   const body = 'Otomatik sağlık kontrolü (30 dakikada bir) şu sorunları buldu:\n\n' + text + '\n\n' + head + 'Durum sayfası: https://' + repo.split('/')[0].toLowerCase() + '.github.io/' + repo.split('/')[1] + '/durum/\n\nSorunlar giderilince bu kayıt kendiliğinden kapanır.\n<!-- imza:' + sig + ' -->';
   const post = (path, method, o) => api(path, { method, body: JSON.stringify(o) });
-  if (probs.length && !open) await post('/repos/' + repo + '/issues', 'POST', { title: TITLE, body });
-  else if (probs.length && !open.body.includes('<!-- imza:' + sig + ' -->')) {
+  const page = 'https://' + repo.split('/')[0].toLowerCase() + '.github.io/' + repo.split('/')[1] + '/durum/';
+  const plain = (t) => t.replace(/\*\*/g, '');
+  if (probs.length && !open) {
+    await post('/repos/' + repo + '/issues', 'POST', { title: TITLE, body });
+    await sendTelegram('🚨 metyu sağlık alarmı\n\n' + plain(text) + '\n\n' + head + page);
+  } else if (probs.length && !open.body.includes('<!-- imza:' + sig + ' -->')) {
+    await sendTelegram('⚠️ metyu sağlık durumu değişti\n\n' + plain(text) + '\n\n' + page);
     await post('/repos/' + repo + '/issues/' + open.number, 'PATCH', { body });
     await post('/repos/' + repo + '/issues/' + open.number + '/comments', 'POST', { body: 'Durum değişti:\n\n' + text });
   } else if (!probs.length && open) {
     await post('/repos/' + repo + '/issues/' + open.number + '/comments', 'POST', { body: 'Tüm kontroller yeniden geçiyor. ' + head.trim() });
     await post('/repos/' + repo + '/issues/' + open.number, 'PATCH', { state: 'closed' });
+    await sendTelegram('✅ metyu yeniden sağlıklı. ' + head.trim());
   }
 }
