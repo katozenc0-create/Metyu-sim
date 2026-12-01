@@ -1,0 +1,10 @@
+[01.12.2026 06:44:05] Önceki portföy yüklendi
+[01.12.2026 06:44:05] metyu runner başladı · BTCUSDT, ETHUSDT, SOLUSDT · 4h bar · 3x · işlem başına portföyün %1'i · sanal para
+[01.12.2026 06:44:05] Durum sayfası: http://127.0.0.1:8787
+[01.12.2026 06:44:06] [BTC] Geçmişten 399 bar yüklendi (Hyperliquid)
+[01.12.2026 06:44:06] [ETH] Geçmişten 399 bar yüklendi (Hyperliquid)
+[01.12.2026 06:44:06] [SOL] Geçmişten 399 bar yüklendi (Hyperliquid)
+[01.12.2026 06:44:09] Fiyat kaynağı: Hyperliquid
+[01.12.2026 08:00:02] Durum · portföy 10.231,97 (+231,97) · BTC – · ETH – · SOL –
+[01.12.2026 12:00:01] Durum · portföy 10.231,97 (+231,97) · BTC – · ETH – · SOL –
+[01.12.2026 12:19:33] Kapanıyor; durum kaydedildi
