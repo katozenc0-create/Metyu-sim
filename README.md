@@ -10,16 +10,9 @@ Railway'de: **New Project → Deploy from GitHub repo → bu depo**. Sonra Varia
 
 Bu depo, özel `metyu` deposunun yayın kopyasıdır; ana geliştirme orada yapılır.
 
-## Ücretsiz sürekli sanal çalışma (GitHub Actions)
+## Sürekli sanal çalışma (Railway)
 
-`.github/workflows/surekli-sanal.yml` çalıştırıcıyı ~5,5 saatlik çalışmalar halinde kesintisize yakın çalıştırır ve durumu `veri` dalına kaydeder; sonraki çalışma oradan devam eder.
-
-- **Zincir:** biten çalışma bir sonrakini kendisi başlatır; arada birkaç dakika kalır.
-- **Bekçi:** zamanlayıcı 30 dakikada bir bakar, çalışan yoksa başlatır. (GitHub zamanlanmış çalışmaları atlayabiliyor; eski 6 saatlik düzende bir atlama portföyü saatlerce izlemesiz bırakıyordu.)
-
-Sonuçlar `veri` dalında: `metyu-log.txt` (olaylar), `metyu-trades.csv` (kapanan işlemler), `metyu-state.json` (portföy), `raporlar/` (haftalık rapor). Aradaki kısa boşlukta stoplar izlenmez; program açılınca barları borsadan doğrular ve stopları ilk fiyatta kontrol eder. Gerçek 7/24 değildir.
-
-İlk çalıştırma: **Actions** sekmesi → **Sürekli sanal çalışma** → **Run workflow**. Telefondan durum: `durum/` sayfası.
+7/24 sanal portföy artık Railway'de çalışıyor: https://metyu-production.up.railway.app . Eski `surekli-sanal` GitHub Actions iş akışı kaldırıldı; `veri` dalı yalnızca eski sonuçların arşivi olarak duruyor.
 
 ## Karar testi ve güvenlik
 

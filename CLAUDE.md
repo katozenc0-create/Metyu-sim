@@ -1,6 +1,6 @@
 # Metyu-sim — çalışma kuralları (Claude için)
 
-Bu depo özel `metyu` deposunun yayın kopyasıdır; ek olarak `index.html` (hafif simülatör), `durum/` (telefon durum sayfası) ve `surekli-sanal` iş akışı (sonuçlar `veri` dalında) buradadır.
+Bu depo özel `metyu` deposunun yayın kopyasıdır; ek olarak `index.html` (hafif simülatör), `durum/` (telefon durum sayfası) buradadır. 7/24 portföy Railway'de çalışır; eski `surekli-sanal` iş akışı kaldırıldı (`veri` dalı arşiv).
 
 ## Tasarruf modu (her oturumda geçerli)
 Kullanıcı Claude kontörünün tutumlu harcanmasını istiyor.
