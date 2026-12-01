@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -52,6 +53,7 @@ const CFG = {
   logFile: path.join(DATA, 'metyu-log.txt'),
   tradesFile: path.join(DATA, 'metyu-trades.csv'),
   reportsDir: path.join(DATA, 'raporlar'),
+  trainDir: path.join(DATA, 'egitim-verisi'),
 };
 const TF_OF_BAR = { 60: '1m', 300: '5m', 900: '15m', 3600: '1h', 14400: '4h' };
 if (!TF_OF_BAR[CFG.bar]) { console.error('--bar şunlardan biri olmalı: 60, 300, 900, 3600, 14400'); process.exit(1); }
@@ -750,6 +752,42 @@ if (args['report-now']) {
   process.exit(0);
 }
 
+// ---------- Daily training (egitim/gunluk.mjs): market data + labelled trade journal, once a day ----------
+// Runs in a child process at 21:10 UTC (00:10 Istanbul) for the previous UTC day, using this runner's own trade file.
+// Output stays on the data volume (egitim-verisi/) and is shown on the status page. Skipped if the script is absent.
+const TRAIN_SCRIPT = path.join(DIR, 'egitim', 'gunluk.mjs');
+const TRAIN_LAST = path.join(CFG.trainDir, 'son.json');
+let trainBusy = false;
+function trainLast() { try { return JSON.parse(fs.readFileSync(TRAIN_LAST, 'utf8')); } catch (e) { return null; } }
+function trainCheck(force) {
+  if (trainBusy || !fs.existsSync(TRAIN_SCRIPT)) return;
+  const now = Date.now(), d = new Date(now);
+  if (!force && d.getUTCHours() * 60 + d.getUTCMinutes() < 21 * 60 + 10) return;
+  const day = new Date(now - 86400e3).toISOString().slice(0, 10), last = trainLast();
+  if (!force && last && last.gun === day) return;
+  trainBusy = true; fs.mkdirSync(CFG.trainDir, { recursive: true });
+  // Always this runner's own trade file (never another portfolio's); a missing file is reported, not fatal.
+  const argv = [TRAIN_SCRIPT, '--gun', day, '--cikti', CFG.trainDir, '--islemler', CFG.tradesFile];
+  const p = spawn(process.execPath, argv, { cwd: DIR, stdio: ['ignore', 'ignore', 'pipe'] });
+  let errTxt = ''; p.stderr.on('data', (b) => { errTxt = (errTxt + b).slice(-500); });
+  const kill = setTimeout(() => p.kill('SIGKILL'), 10 * 60e3);
+  p.on('close', (code) => {
+    clearTimeout(kill); trainBusy = false;
+    const ok = code === 0;
+    try { fs.writeFileSync(TRAIN_LAST, JSON.stringify({ gun: day, t: Date.now(), ok, hata: ok ? null : errTxt.trim() || 'çıkış kodu ' + code })); } catch (e) { /* volume full */ }
+    out('Günlük eğitim ' + day + ': ' + (ok ? 'tamam' : 'HATA (' + (errTxt.trim().split('\n').pop() || code) + ')'));
+    tg('Günlük eğitim ' + day + ': ' + (ok ? 'tamam' : 'hata, durum sayfasına bak'), !ok);
+  });
+  p.on('error', (e) => { clearTimeout(kill); trainBusy = false; out('Günlük eğitim başlatılamadı: ' + e.message); });
+}
+function trainHtml() {
+  if (!fs.existsSync(TRAIN_SCRIPT)) return '';
+  const last = trainLast(), dir = path.join(CFG.trainDir, 'gunluk');
+  const days = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort().reverse().slice(0, 7) : [];
+  return '<h2 style="font-size:13px;color:#8a9aa1">GÜNLÜK EĞİTİM</h2><p>' + (last ? 'Son çalışma: ' + esc(last.gun) + ' · ' + (last.ok ? 'tamam' : '<b style="color:#ff6b6b">hata: ' + esc(last.hata || '') + '</b>') : 'Henüz çalışmadı (her gece 00:10, İstanbul)') +
+    (days.length ? '<br>Günlükler: ' + days.map((f) => '<a href="/egitim/' + f.slice(0, 10) + '">' + f.slice(0, 10) + '</a>').join(' · ') : '') + '</p>';
+}
+
 // ---------- Status line per bar, and a read-only status page ----------
 let lastStatusBar = null;
 function barDone(c) {
@@ -840,6 +878,8 @@ if (CFG.port > 0 && !args['telegram-setup']) {
       if (!viewAllowed(req, res)) return;
       if (req.url.startsWith('/json')) { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(snapshot(), null, 2)); return; }
       if (req.url.startsWith('/rapor-simdi')) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(buildReport(Date.now() - 7 * 86400e3, Date.now())); return; }
+      const g = req.url.match(/^\/egitim\/(\d{4}-\d{2}-\d{2})$/);
+      if (g) { const f = path.join(CFG.trainDir, 'gunluk', g[1] + '.md'); if (fs.existsSync(f)) { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end(fs.readFileSync(f)); return; } }
       const m = req.url.match(/^\/raporlar\/(metyu-rapor-[\d-]+\.html)$/);
       if (m) { const f = path.join(CFG.reportsDir, m[1]); if (fs.existsSync(f)) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(fs.readFileSync(f)); return; } }
       const s = snapshot(), p = s.portfolio;
@@ -853,7 +893,7 @@ if (CFG.port > 0 && !args['telegram-setup']) {
         '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><tr><th>Sembol</th><th>Fiyat</th><th>Alt hesap</th><th>Pozisyon</th><th>Model</th></tr>' +
         s.symbols.map((x) => '<tr><td>' + esc(short(x.symbol)) + '</td><td>' + (x.price ? esc(E.num(x.price, 2)) : '–') + '</td><td>' + esc(money(x.equity)) + '</td><td>' +
           (x.position ? esc(x.position.side + ' · stop ' + E.num(x.position.stop, 2)) : '–') + '</td><td style="text-align:left">' + esc(x.model || 'öğreniyor…') + (x.lastVeto ? '<br><small style="color:#f2b84b">' + esc(x.lastVeto) + '</small>' : '') + '</td></tr>').join('') +
-        '</table></div><h2 style="font-size:13px;color:#8a9aa1">GERÇEK İŞLEM KİLİDİ</h2>' + readinessHtml(s.readiness) + '<h2 style="font-size:13px;color:#8a9aa1">SON OLAYLAR</h2><pre style="white-space:pre-wrap;background:#151c20;padding:10px;border-radius:8px;font-size:12px">' + esc(s.recent.slice().reverse().join('\n')) + '</pre>' +
+        '</table></div><h2 style="font-size:13px;color:#8a9aa1">GERÇEK İŞLEM KİLİDİ</h2>' + readinessHtml(s.readiness) + trainHtml() + '<h2 style="font-size:13px;color:#8a9aa1">SON OLAYLAR</h2><pre style="white-space:pre-wrap;background:#151c20;padding:10px;border-radius:8px;font-size:12px">' + esc(s.recent.slice().reverse().join('\n')) + '</pre>' +
         '<p>Raporlar: <a href="/rapor-simdi">son 7 gün (şimdi)</a>' + reports.map((f) => ' · <a href="/raporlar/' + f + '">' + esc(f.replace('metyu-rapor-', '').replace('.html', '')) + '</a>').join('') + '</p>' +
         '<p style="color:#8a9aa1">Sayfa ' + (CFG.eco ? 60 : 10) + ' sn\'de bir yenilenir. Ham veri: <a href="/json">/json</a></p></body></html>');
     } catch (e) { res.writeHead(500); res.end('hata: ' + e.message); }
@@ -874,6 +914,7 @@ setInterval(pollDepth, CFG.eco ? 120000 : 30000);
 setInterval(pollFunding, CFG.eco ? 300000 : 60000); setInterval(pollFng, 30 * 60000); setInterval(pollCalendar, 3 * 3600e3);
 setTimeout(liveCheck, 3000); setInterval(liveCheck, 20000);
 setInterval(reportCheck, 10 * 60000); setTimeout(reportCheck, 5000);
+setInterval(trainCheck, 5 * 60000); setTimeout(trainCheck, 60000);
 setInterval(save, CFG.eco ? 120000 : 30000);
 if (TG) { setInterval(tgPoll, CFG.eco ? 15000 : 4000); tg('metyu başladı · ' + CFG.symbols.map(short).join(', ') + ' · ' + TF_OF_BAR[CFG.bar] + ' bar · ' + CFG.lev + 'x · sanal para', true); out('Telegram bildirimleri açık'); }
 }
