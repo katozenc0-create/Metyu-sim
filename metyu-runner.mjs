@@ -176,7 +176,7 @@ function readState(file) {
       const c = d.ctx && d.ctx[sym];
       if (c && c.acct && typeof c.acct.cash === 'number') {
         C[sym] = Object.assign(newCtx(sym), c, { sym });
-        if (!same) { C[sym].closes = []; C[sym].bars = []; C[sym].barIdx = null; C[sym].st = { cur: null }; C[sym].model = null; }
+        if (!same) { C[sym].closes = []; C[sym].bars = []; C[sym].barIdx = null; C[sym].st = { cur: null }; C[sym].model = null; C[sym].shadow = null; }
       } else C[sym] = newCtx(sym);
     }
     const dropped = Object.keys(d.ctx || {}).filter((s) => !CFG.symbols.includes(s));
@@ -198,7 +198,8 @@ function save() {
   for (const sym of CFG.symbols) {
     const c = C[sym];
     ctx[sym] = { acct: Object.assign({}, c.acct, { book: null, events: c.acct.events.slice(-100), history: (c.acct.history || []).slice(-3000) }),
-      model: c.model, closes: c.closes, bars: c.bars, barIdx: c.barIdx, st: c.st, blocked: c.blocked, lastSide: c.lastSide, lastLearnTry: c.lastLearnTry, ban: c.ban || null };
+      model: c.model, closes: c.closes, bars: c.bars, barIdx: c.barIdx, st: c.st, blocked: c.blocked, lastSide: c.lastSide, lastLearnTry: c.lastLearnTry, ban: c.ban || null,
+      shadow: c.shadow ? Object.assign({}, c.shadow, { acct: Object.assign({}, c.shadow.acct, { book: null, events: [], history: (c.shadow.acct.history || []).slice(-500) }) }) : null };
   }
   try {
     fs.writeFileSync(CFG.state + '.tmp', JSON.stringify({ version: 2, savedAt: Date.now(), barSec: CFG.bar, P, ctx, cal }));
@@ -330,6 +331,7 @@ function gotQuote(sym, bid, ask, name, id) {
   q.bid = bid; q.ask = ask; q.t = now;
   if (!c.curBar) c.curBar = { o: mid, h: mid, l: mid }; else { c.curBar.h = Math.max(c.curBar.h, mid); c.curBar.l = Math.min(c.curBar.l, mid); }
   if (E.onTick(c.acct, bid, ask)) c.blocked = c.lastSide || c.blocked;
+  if (c.shadow) shadowTick(c, bid, ask);
   flushEvents(c);
 }
 function rollBars(c, now, px) {
@@ -354,6 +356,7 @@ function rollBars(c, now, px) {
   c.closes.push(px); c.bars.push({ o: cb.o, h: Math.max(cb.h, px), l: Math.min(cb.l, px), c: px }); c.curBar = null;
   if (c.closes.length > 400) { c.closes.shift(); c.bars.shift(); }
   try { agent(c); } catch (e) { P.counters.errors++; out('[' + short(c.sym) + '] Ajan hatası: ' + e.message); }
+  try { shadowBar(c); } catch (e) { P.counters.errors++; out('[' + short(c.sym) + '] Gölge model hatası: ' + e.message); }
   barDone(c);
 }
 setInterval(() => { for (const sym of CFG.symbols) { const c = C[sym]; if (c.q.bid != null && Date.now() - c.q.t <= BAR_PX_MAX_AGE) rollBars(c, Date.now(), (c.q.bid + c.q.ask) / 2); } }, 1000);
@@ -401,6 +404,91 @@ function agent(c) {
   flushEvents(c);
 }
 
+// ---------- Shadow model (E5, champion–challenger): paper only, information only ----------
+// The nightly retraining (egitim/yeniden.mjs) picks a model on the last 90 days. When it differs from the live
+// (champion) model, it runs as a challenger next to it: same bars, same quotes, same risk rules, its own separate
+// virtual sub-account. Its trades never touch the portfolio, the trade file or Telegram. The live model is never
+// switched automatically; the status page compares the two and the switch is the owner's decision.
+const SHADOW_DIR = path.join(CFG.trainDir, 'yeniden'), SHADOW_MIN_N = 10;
+const modelKey = (ch) => ch ? JSON.stringify([ch.name, ch.prm || null, ch.filters || null, ch.pm || null]) : null;
+function shadowAccount(sym) {
+  const a = subAccount();
+  if (CFG.venue === 'binance') { a.venue = null; a.fee = 0.0005; } else E.setVenue(a, CFG.venue, sym);
+  return a;
+}
+function shadowLatest() {
+  try {
+    const f = fs.readdirSync(SHADOW_DIR).filter((x) => /^\d{4}-\d{2}-\d{2}\.json$/.test(x)).sort().pop();
+    return f ? JSON.parse(fs.readFileSync(path.join(SHADOW_DIR, f), 'utf8')) : null;
+  } catch (e) { return null; }
+}
+function shadowRebuild(c) {
+  const g = c.shadow;
+  if (!g) return;
+  g.st = { cur: null };
+  for (let i = Math.max(2, E.warmFor(g.chosen.name, g.chosen.prm)); i <= c.closes.length; i++) E.signalFor(g.chosen.name, g.st, c.closes.slice(0, i), c.bars.slice(0, i), g.chosen.prm);
+}
+// Picks up the newest retraining result (after each nightly run, and on start). A challenger that keeps winning
+// the nightly vote keeps running; a new one starts from scratch; one that equals the live model is dropped.
+function shadowLoad() {
+  const f = shadowLatest();
+  if (!f || f.bar !== CFG.bar || !f.semboller) return;
+  for (const sym of CFG.symbols) {
+    const c = C[sym], s = f.semboller[sym];
+    if (!s || s.hata) continue;                                   // failed tonight: keep whatever runs
+    const ch = s.fresh && s.fresh.chosen, live = c.model && c.model.chosen;
+    if (!ch || modelKey(ch) === modelKey(live)) {
+      if (c.shadow) out('[' + short(sym) + '] Gölge model kaldırıldı: ' + (ch ? 'canlı modelle aynı' : 'son 90 günde güvenilir strateji yok'));
+      c.shadow = null; continue;
+    }
+    if (c.shadow && modelKey(c.shadow.chosen) === modelKey(ch)) { c.shadow.gun = f.gun; continue; }
+    c.shadow = { chosen: ch, gun: f.gun, since: Date.now(), acct: shadowAccount(sym), st: { cur: null }, lastSide: null, blocked: null };
+    shadowRebuild(c);
+    out('[' + short(sym) + '] Gölge model: ' + descCore(ch) + ' (' + f.gun + ' yeniden eğitimi); canlı modelin yanında ayrı sanal hesapla izleniyor');
+  }
+}
+function shadowTick(c, bid, ask) {
+  const g = c.shadow;
+  if (E.onTick(g.acct, bid, ask)) g.blocked = g.lastSide || g.blocked;
+  if (g.acct.events.length > 100) g.acct.events = g.acct.events.slice(-20);
+}
+// The live agent's rules on the same bar, minus the cross-symbol "same side" limit (it depends on live positions).
+function shadowBar(c) {
+  const g = c.shadow;
+  if (!g || !fresh(c) || c.stale) return;
+  const ch = g.chosen, a = g.acct;
+  if (c.closes.length < E.warmFor(ch.name, ch.prm)) return;
+  const sg = E.signalFor(ch.name, g.st, c.closes, c.bars, ch.prm);
+  if (g.blocked && sg.side !== g.blocked) g.blocked = null;
+  if (a.pos && sg.side !== a.pos.side) E.closePos(a, fill(c, a.pos.side, true), 'Sinyal ile');
+  const scale = ch.strong ? 1 : CFG.weakRisk;
+  const veto = !sg.side || a.pos || sg.side === g.blocked || P.halt || P.paused || calendarBlock() || a.halt || !(scale > 0) ||
+    (c.q.ask - c.q.bid) / c.q.ask > MAX_SPREAD || E.filterBlocks(sg.side, ch.filters, { funding: c.funding, fng: mkt.fng, macro: macroNow() });
+  if (!veto) {
+    try { a.risk = BASE_RISK * scale; E.openPos(a, sg.side, fill(c, sg.side, false), sg.stop, CFG.lev, ch.pm || null); a.pos.src = 'golge'; a.pos.strat = ch.name; g.lastSide = sg.side; } catch (e) { /* refused by risk or venue rules */ }
+  }
+  if (a.events.length > 100) a.events = a.events.slice(-20);
+}
+const closedSince = (a, t) => { const tr = (a.history || []).filter((h) => h.tClose >= t); return { n: tr.length, pnl: tr.reduce((x, h) => x + h.pnl, 0), win: tr.filter((h) => h.pnl > 0).length }; };
+function shadowCompare(c) {
+  const g = c.shadow;
+  if (!g) return null;
+  const live = closedSince(c.acct, g.since), sh = closedSince(g.acct, g.since);
+  const verdict = live.n < SHADOW_MIN_N || sh.n < SHADOW_MIN_N ? 'az örnek (ikisinde de en az ' + SHADOW_MIN_N + ' işlem gerekir)' : sh.pnl > live.pnl ? 'aday önde' : 'canlı model önde';
+  return { live, shadow: sh, open: g.acct.pos ? g.acct.pos.side : null, equity: E.equity(g.acct) - g.acct.start, verdict };
+}
+function shadowHtml() {
+  const rows = CFG.symbols.filter((s) => C[s].shadow).map((s) => {
+    const c = C[s], g = c.shadow, k = shadowCompare(c), kz = (x) => (x >= 0 ? '+' : '') + money(x);
+    return '<tr><td><b>' + esc(short(s)) + '</b></td><td>' + esc(c.model ? descCore(c.model.chosen) : '–') + '</td><td>' + esc(descCore(g.chosen)) + '<br><small>' + esc(g.gun + ' eğitimi · ' + ts(g.since) + ' başladı') + '</small></td><td>' +
+      k.live.n + ' işlem · ' + kz(k.live.pnl) + '</td><td>' + k.shadow.n + ' işlem · ' + kz(k.shadow.pnl) + (k.open ? ' · açık ' + sideTr(k.open) : '') + '</td><td>' + esc(k.verdict) + '</td></tr>';
+  });
+  if (!rows.length && !fs.existsSync(SHADOW_DIR)) return '';
+  return '<h2 style="font-size:13px;color:#8a9aa1">GÖLGE MODEL (CANLI VE ADAY)</h2>' + (rows.length ?
+    '<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:12px"><tr><th>Sembol</th><th>Canlı model</th><th>Aday (son 90 gün)</th><th>Canlı, aday başladıktan sonra</th><th>Aday</th><th>Durum</th></tr>' + rows.join('') + '</table></div>' : '<p>Şu an aday yok: yeniden eğitim canlı modelle aynı sonucu verdi ya da henüz çalışmadı.</p>') +
+    '<p style="font-size:12px;color:#8a9aa1">Aday ayrı bir sanal hesapla, aynı fiyatlar ve aynı risk kurallarıyla işlem yapar; portföyü etkilemez. Canlı model kendiliğinden değişmez, geçiş senin kararın.</p>';
+}
+
 // ---------- Warm-up from history ----------
 // Strategies carry state (e.g. the side of the last breakout). After bars are reloaded or the model changes, that
 // state is rebuilt by replaying the model over the loaded bars — the same warmed-up state the learner tested with.
@@ -424,10 +512,10 @@ function seed(c, actFor) {
     if (Math.floor(done[done.length - 1].t / barMs()) !== idx - 1) throw new Error('son kapanan mum henüz gelmedi');
     c.closes = done.map((k) => k.c); c.bars = done.map((k) => ({ o: k.o, h: k.h, l: k.l, c: k.c }));
     c.barIdx = idx; c.stale = false;
-    rebuildState(c);
+    rebuildState(c); shadowRebuild(c);
     out('[' + short(c.sym) + '] Geçmişten ' + done.length + ' bar yüklendi (' + res.venue + ')');
     // Decide on the just-closed bar only while it is recent (first 3 minutes of the new bar); otherwise wait for the next close.
-    if (c.actFor === idx && now - idx * barMs() < Math.min(180e3, barMs() / 4)) { try { agent(c); } catch (e) { P.counters.errors++; out('[' + short(c.sym) + '] Ajan hatası: ' + e.message); } }
+    if (c.actFor === idx && now - idx * barMs() < Math.min(180e3, barMs() / 4)) { try { agent(c); shadowBar(c); } catch (e) { P.counters.errors++; out('[' + short(c.sym) + '] Ajan hatası: ' + e.message); } }
     c.actFor = null;
   }).catch((e) => out('[' + short(c.sym) + '] Geçmiş barlar yüklenemedi (' + e.message + '); 1 dk sonra yeniden denenecek'))
     .finally(() => { c.seeding = false; if (c.stale || c.closes.length < MAX_WARM) setTimeout(() => seed(c), 60000); });
@@ -451,7 +539,7 @@ function pollFunding() {
   first().catch(() => second())
     .then((x) => {
       mkt.fundSrc = x.src; mkt.t = Date.now();
-      for (const sym of CFG.symbols) { const f = x.m[sym]; if (isFinite(f) && Math.abs(f) <= 0.02) { /* beyond ±2% per 8 h: bad data, keep the last rate */ C[sym].funding = f; C[sym].acct.fund = f; } }
+      for (const sym of CFG.symbols) { const f = x.m[sym]; if (isFinite(f) && Math.abs(f) <= 0.02) { /* beyond ±2% per 8 h: bad data, keep the last rate */ C[sym].funding = f; C[sym].acct.fund = f; if (C[sym].shadow) C[sym].shadow.acct.fund = f; } }
     }).catch(() => { /* keep the last known rates */ });
 }
 // Order book every 30 s per symbol: orders fill by walking it. Older than 2 min: back to the slippage floor.
@@ -788,20 +876,26 @@ function trainCheck(force) {
   const now = Date.now(), d = new Date(now);
   if (!force && d.getUTCHours() * 60 + d.getUTCMinutes() < 21 * 60 + 10) return;
   const day = new Date(now - 86400e3).toISOString().slice(0, 10), last = trainLast();
-  if (!force && last && last.gun === day) return;
+  // A failed run is retried once, an hour later (a network blip should not cost the day's data).
+  if (!force && last && last.gun === day && (last.ok || (last.deneme || 1) >= 2 || now - last.t < 60 * 60e3)) return;
+  const deneme = last && last.gun === day ? (last.deneme || 1) + 1 : 1;
   trainBusy = true; fs.mkdirSync(CFG.trainDir, { recursive: true });
   // Always this runner's own trade file (never another portfolio's); a missing file is reported, not fatal.
   // --durum/--bar/--kaldirac: step 4 retrains on the last 90 days and compares with this runner's live models (read only).
   const argv = [TRAIN_SCRIPT, '--gun', day, '--cikti', CFG.trainDir, '--islemler', CFG.tradesFile, '--durum', CFG.state, '--bar', String(CFG.bar), '--kaldirac', String(CFG.lev)];
   const p = spawn(process.execPath, argv, { cwd: DIR, stdio: ['ignore', 'ignore', 'pipe'] });
   let errTxt = ''; p.stderr.on('data', (b) => { errTxt = (errTxt + b).slice(-500); });
-  const kill = setTimeout(() => p.kill('SIGKILL'), 25 * 60e3);   // step 4 runs three walk-forwards
+  let timedOut = false;
+  const kill = setTimeout(() => { timedOut = true; p.kill('SIGKILL'); }, 25 * 60e3);   // step 4 runs three walk-forwards
   p.on('close', (code) => {
     clearTimeout(kill); trainBusy = false;
     const ok = code === 0;
-    try { fs.writeFileSync(TRAIN_LAST, JSON.stringify({ gun: day, t: Date.now(), ok, hata: ok ? null : errTxt.trim() || 'çıkış kodu ' + code })); } catch (e) { /* volume full */ }
-    out('Günlük eğitim ' + day + ': ' + (ok ? 'tamam' : 'HATA (' + (errTxt.trim().split('\n').pop() || code) + ')'));
-    tg('Günlük eğitim ' + day + ': ' + (ok ? 'tamam' : 'hata, durum sayfasına bak'), !ok);
+    if (ok) setTimeout(shadowLoad, 1000);   // a new challenger may be waiting
+    const hata = ok ? null : timedOut ? 'zaman aşımı (25 dk)' : errTxt.trim() || 'çıkış kodu ' + code;
+    try { fs.writeFileSync(TRAIN_LAST, JSON.stringify({ gun: day, t: Date.now(), ok, hata, deneme })); } catch (e) { /* volume full */ }
+    const again = !ok && deneme < 2 ? ', bir saat sonra yeniden denenecek' : '';
+    out('Günlük eğitim ' + day + ': ' + (ok ? 'tamam' : 'HATA (' + (hata.split('\n').pop()) + ')' + again));
+    tg('Günlük eğitim ' + day + ': ' + (ok ? 'tamam' : 'hata, durum sayfasına bak' + again), !ok);
   });
   p.on('error', (e) => { clearTimeout(kill); trainBusy = false; out('Günlük eğitim başlatılamadı: ' + e.message); });
 }
@@ -809,7 +903,7 @@ function trainHtml() {
   if (!fs.existsSync(TRAIN_SCRIPT)) return '';
   const last = trainLast(), dir = path.join(CFG.trainDir, 'gunluk');
   const days = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort().reverse().slice(0, 7) : [];
-  return '<h2 style="font-size:13px;color:#8a9aa1">GÜNLÜK EĞİTİM</h2><p>' + (last ? 'Son çalışma: ' + esc(last.gun) + ' · ' + (last.ok ? 'tamam' : '<b style="color:#ff6b6b">hata: ' + esc(last.hata || '') + '</b>') : 'Henüz çalışmadı (her gece 00:10, İstanbul)') +
+  return '<h2 style="font-size:13px;color:#8a9aa1">GÜNLÜK EĞİTİM</h2><p>' + (last ? 'Son çalışma: ' + esc(last.gun) + ' · ' + (last.ok ? 'tamam' : '<b style="color:#ff6b6b">hata: ' + esc(last.hata || '') + '</b>' + ((last.deneme || 1) < 2 ? ' (bir saat sonra yeniden denenecek)' : '')) : 'Henüz çalışmadı (her gece 00:10, İstanbul)') +
     (days.length ? '<br>Günlükler: ' + days.map((f) => '<a href="/egitim/' + f.slice(0, 10) + '">' + f.slice(0, 10) + '</a>').join(' · ') : '') + '</p>';
 }
 
@@ -862,7 +956,7 @@ function snapshot() {
       equity: E.equity(a), trades: a.trades, funding: c.funding ?? null, bars: c.closes.length,
       position: a.pos ? { side: a.pos.side, entry: a.pos.entry, stop: a.pos.stop, lev: a.pos.lev } : null,
       model: c.model ? desc(c.model.chosen) : null, evidence: c.model && c.model.chosen ? (c.model.chosen.t == null ? null : { t: c.model.chosen.t, strong: !!c.model.chosen.strong }) : null,
-      barsVerified: !c.stale, quarantine: c.ban && c.ban.until > Date.now() ? { strategy: SNAME[c.ban.name], until: new Date(c.ban.until).toISOString() } : null, lastVeto: c.vetoLast || null }; }),
+      barsVerified: !c.stale, shadow: c.shadow ? Object.assign({ model: desc(c.shadow.chosen), gun: c.shadow.gun, since: new Date(c.shadow.since).toISOString() }, shadowCompare(c)) : null, quarantine: c.ban && c.ban.until > Date.now() ? { strategy: SNAME[c.ban.name], until: new Date(c.ban.until).toISOString() } : null, lastVeto: c.vetoLast || null }; }),
     recent: CFG.symbols.flatMap((s) => C[s].acct.events.slice(-12).map((x) => ({ t: x.t, msg: '[' + short(s) + '] ' + x.msg }))).sort((a, b) => a.t - b.t).slice(-20)
       .map((x) => ts(x.t) + '  ' + x.msg),
   };
@@ -918,7 +1012,7 @@ if (CFG.port > 0 && !args['telegram-setup']) {
         '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><tr><th>Sembol</th><th>Fiyat</th><th>Alt hesap</th><th>Pozisyon</th><th>Model</th></tr>' +
         s.symbols.map((x) => '<tr><td>' + esc(short(x.symbol)) + '</td><td>' + (x.price ? esc(E.num(x.price, 2)) : '–') + '</td><td>' + esc(money(x.equity)) + '</td><td>' +
           (x.position ? esc(x.position.side + ' · stop ' + E.num(x.position.stop, 2)) : '–') + '</td><td style="text-align:left">' + esc(x.model || 'öğreniyor…') + (x.lastVeto ? '<br><small style="color:#f2b84b">' + esc(x.lastVeto) + '</small>' : '') + '</td></tr>').join('') +
-        '</table></div><h2 style="font-size:13px;color:#8a9aa1">GERÇEK İŞLEM KİLİDİ</h2>' + readinessHtml(s.readiness) + trainHtml() + '<h2 style="font-size:13px;color:#8a9aa1">SON OLAYLAR</h2><pre style="white-space:pre-wrap;background:#151c20;padding:10px;border-radius:8px;font-size:12px">' + esc(s.recent.slice().reverse().join('\n')) + '</pre>' +
+        '</table></div><h2 style="font-size:13px;color:#8a9aa1">GERÇEK İŞLEM KİLİDİ</h2>' + readinessHtml(s.readiness) + trainHtml() + shadowHtml() + '<h2 style="font-size:13px;color:#8a9aa1">SON OLAYLAR</h2><pre style="white-space:pre-wrap;background:#151c20;padding:10px;border-radius:8px;font-size:12px">' + esc(s.recent.slice().reverse().join('\n')) + '</pre>' +
         '<p>Raporlar: <a href="/rapor-simdi">son 7 gün (şimdi)</a>' + reports.map((f) => ' · <a href="/raporlar/' + f + '">' + esc(f.replace('metyu-rapor-', '').replace('.html', '')) + '</a>').join('') + '</p>' +
         '<p style="color:#8a9aa1">Sayfa ' + (CFG.eco ? 60 : 10) + ' sn\'de bir yenilenir. Ham veri: <a href="/json">/json</a></p></body></html>');
     } catch (e) { res.writeHead(500); res.end('hata: ' + e.message); }
@@ -936,13 +1030,15 @@ if (HOSTED && DATA === DIR) out('UYARI: METYU_DATA_DIR ayarlı değil; barındı
 out('metyu runner başladı · ' + CFG.symbols.join(', ') + ' · ' + TF_OF_BAR[CFG.bar] + ' bar · ' + CFG.lev + 'x · işlem başına portföyün %' + E.num(CFG.riskPerTrade * 100, 0) + '\'i · sanal para' + (CFG.eco ? ' · tasarruf modu' : ''));
 // Exchange rules on every sub-account, saved or new (a saved account keeps its open position as it was).
 for (const s of CFG.symbols) if (CFG.venue === 'binance') { C[s].acct.venue = null; C[s].acct.fee = 0.0005; } else E.setVenue(C[s].acct, CFG.venue, s);
+for (const s of CFG.symbols) if (C[s].shadow) { if (CFG.venue === 'binance') { C[s].shadow.acct.venue = null; C[s].shadow.acct.fee = 0.0005; } else E.setVenue(C[s].shadow.acct, CFG.venue, s); }
 out('Emir kuralları: ' + (CFG.venue === 'hyperliquid' ? 'Hyperliquid (ücret %0,045, adım ve 10 $ alt sınır, önce onun defteri ve fonlaması)' : 'genel (Binance)') + ' · sanal para, emir gönderilmez');
-connect(0); CFG.symbols.forEach((s) => seed(C[s])); pollFunding(); pollFng(); pollMacro(); pollCalendar(); pollDepth();
+shadowLoad(); connect(0); CFG.symbols.forEach((s) => seed(C[s])); pollFunding(); pollFng(); pollMacro(); pollCalendar(); pollDepth();
 setInterval(pollDepth, CFG.eco ? 120000 : 30000);
 setInterval(pollFunding, CFG.eco ? 300000 : 60000); setInterval(pollFng, 30 * 60000); setInterval(pollMacro, 3 * 3600e3); setInterval(pollCalendar, 3 * 3600e3);
 setTimeout(liveCheck, 3000); setInterval(liveCheck, 20000);
 setInterval(reportCheck, 10 * 60000); setTimeout(reportCheck, 5000);
 setInterval(trainCheck, 5 * 60000); setTimeout(trainCheck, 60000);
+setInterval(shadowLoad, 10 * 60000);
 setInterval(save, CFG.eco ? 120000 : 30000);
 if (TG) { setInterval(tgPoll, CFG.eco ? 15000 : 4000); tg('metyu başladı · ' + CFG.symbols.map(short).join(', ') + ' · ' + TF_OF_BAR[CFG.bar] + ' bar · ' + CFG.lev + 'x · sanal para', true); out('Telegram bildirimleri açık'); }
 }
