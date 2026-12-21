@@ -48,6 +48,9 @@ const CFG = {
   banDays: +(args['ban-days'] || 7),                              // a model that failed live is not re-adopted for this long
   // Savings mode: fewer requests and less CPU, for hosting billed by usage. Trading rules are unchanged.
   eco: !!args.tasarruf || process.env.METYU_TASARRUF === '1',
+  // Exchange whose order rules the paper accounts follow (fee, size and price steps, minimum order value, and its own
+  // order book and funding first). 'binance' keeps the earlier generic model. Paper money either way: no orders are sent.
+  venue: String(args.borsa || process.env.METYU_BORSA || 'hyperliquid').toLowerCase(),
   html: args.html || path.join(DIR, 'simulator.html'),
   state: args.state || path.join(DATA, 'metyu-state.json'),
   logFile: path.join(DATA, 'metyu-log.txt'),
@@ -58,6 +61,7 @@ const CFG = {
 const TF_OF_BAR = { 60: '1m', 300: '5m', 900: '15m', 3600: '1h', 14400: '4h' };
 if (!TF_OF_BAR[CFG.bar]) { console.error('--bar şunlardan biri olmalı: 60, 300, 900, 3600, 14400'); process.exit(1); }
 if (!(CFG.weakRisk >= 0 && CFG.weakRisk <= 1)) { console.error('--weak-risk 0 ile 1 arasında olmalı'); process.exit(1); }
+if (!['hyperliquid', 'binance'].includes(CFG.venue)) { console.error('--borsa hyperliquid ya da binance olmalı'); process.exit(1); }
 if (!(CFG.lev >= 1 && CFG.lev <= 5)) { console.error('--lev 1 ile 5 arasında olmalı'); process.exit(1); }
 const bad = CFG.symbols.filter((s) => !KNOWN.includes(s));
 if (bad.length || !CFG.symbols.length) { console.error('Desteklenen semboller: ' + KNOWN.join(', ')); process.exit(1); }
@@ -76,7 +80,7 @@ function loadEngine(file) {
   if (!eng || !shared) throw new Error(file + ' içinde motor bölümleri bulunamadı (ENGINE/SHARED işaretleri)');
   const code = eng.split('// ENGINE-END')[0] + '\nconst STRATS = ' + JSON.stringify(STRATS) + ';\n' +
     shared.split('// SHARED-END')[0].replace(/^[^\n]*\n/, '') +
-    '\nreturn { makeAccount, openPos, closePos, onTick, equity, signalFor, warmFor, describeParams, filterBlocks, filterLabel,' +
+    '\nreturn { makeAccount, setVenue, openPos, closePos, onTick, equity, signalFor, warmFor, describeParams, filterBlocks, filterLabel,' +
     ' fetchCandles, fetchMarketHistory, walkForward, DAY_HALT, num, dayKey, DEPTH_DEFAULT, pmLabel };';
   return new Function(code)();
 }
@@ -392,7 +396,7 @@ function agent(c) {
       E.openPos(a, sg.side, fill(c, sg.side, false), sg.stop, CFG.lev, m.chosen.pm || null); a.pos.src = 'live'; a.pos.strat = name; c.lastSide = sg.side;
       const atStop = a.pos.qty * Math.abs(a.pos.entry - a.pos.stop) + a.pos.costs + a.pos.qty * a.pos.stop * (a.fee + a.slip);
       tg(short(c.sym) + ' ' + sideTr(sg.side) + ' açıldı · ' + E.num(a.pos.entry, 2) + ' · stop ' + E.num(a.pos.stop, 2) + ' · stopta kayıp ≈ ' + money(atStop) + ' USDT · ' + SNAME[name] + (sg.votes ? ' (' + sg.votes + ' oy)' : '') + (scale < 1 ? ' · zayıf kanıt, risk x' + scale : ''), false);
-    } catch (e) { /* refused by risk rules */ }
+    } catch (e) { if (a.venue && /emir değeri/.test(e.message)) note(c, 'Emir açılmadı: ' + e.message); /* otherwise refused by risk rules */ }
   }
   flushEvents(c);
 }
@@ -431,16 +435,20 @@ function seed(c, actFor) {
 
 // ---------- Market data: funding per symbol (charged to each sub-account) and Fear & Greed ----------
 const mkt = { fng: null, fundSrc: null, t: 0 };
+const HL_FIRST = CFG.venue === 'hyperliquid'; // the venue's own book and funding first, the other as fallback
 function pollFunding() {
-  fetch('https://fapi.binance.com/fapi/v1/premiumIndex').then((r) => r.json()).then((rows) => {
+  const bin = () => fetch('https://fapi.binance.com/fapi/v1/premiumIndex').then((r) => r.json()).then((rows) => {
     if (!Array.isArray(rows)) throw new Error('yanıt');
     const m = {}; rows.forEach((r) => { m[r.symbol] = +r.lastFundingRate; });
     return { m, src: 'Binance vadeli' };
-  }).catch(() => fetch('https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'metaAndAssetCtxs' }) })
+  });
+  const hl = () => fetch('https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'metaAndAssetCtxs' }) })
     .then((r) => r.json()).then((r) => {
-      const m = {}; r[0].universe.forEach((u, i) => { m[u.name + 'USDT'] = +r[1][i].funding * 8; });
+      const m = {}; r[0].universe.forEach((u, i) => { m[u.name + 'USDT'] = +r[1][i].funding * 8; }); // hourly rate -> per 8 h
       return { m, src: 'Hyperliquid' };
-    }))
+    });
+  const [first, second] = HL_FIRST ? [hl, bin] : [bin, hl];
+  first().catch(() => second())
     .then((x) => {
       mkt.fundSrc = x.src; mkt.t = Date.now();
       for (const sym of CFG.symbols) { const f = x.m[sym]; if (isFinite(f) && Math.abs(f) <= 0.02) { /* beyond ±2% per 8 h: bad data, keep the last rate */ C[sym].funding = f; C[sym].acct.fund = f; } }
@@ -450,11 +458,14 @@ function pollFunding() {
 function pollDepth() {
   for (const sym of CFG.symbols) {
     const c = C[sym], top = (rows) => rows.slice(0, 200).map((r) => [+r[0], +r[1]]).filter((r) => r[0] > 0 && r[1] > 0);
-    fetch('https://api.binance.com/api/v3/depth?symbol=' + sym + '&limit=500').then((r) => r.json()).then((d) => {
+    const bin = () => fetch('https://api.binance.com/api/v3/depth?symbol=' + sym + '&limit=500').then((r) => r.json()).then((d) => {
       if (!d || !Array.isArray(d.bids)) throw new Error('yanıt');
       return { bids: top(d.bids), asks: top(d.asks) };
-    }).catch(() => fetch('https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'l2Book', coin: short(sym) }) })
-      .then((r) => r.json()).then((d) => { const lv = hlLevels(d); if (!lv) throw new Error('yanıt'); return { bids: top(lv[0].map((l) => [l.px, l.sz])), asks: top(lv[1].map((l) => [l.px, l.sz])) }; }))
+    });
+    const hl = () => fetch('https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'l2Book', coin: short(sym) }) })
+      .then((r) => r.json()).then((d) => { const lv = hlLevels(d); if (!lv) throw new Error('yanıt'); return { bids: top(lv[0].map((l) => [l.px, l.sz])), asks: top(lv[1].map((l) => [l.px, l.sz])) }; });
+    const [first, second] = HL_FIRST ? [hl, bin] : [bin, hl];
+    first().catch(() => second())
       .then((b) => {
         if (!b.bids.length || !b.asks.length) return;
         const band = (lv, dir) => lv.reduce((u, l) => (dir * (l[0] / lv[0][0] - 1) <= 0.01 ? u + l[0] * l[1] : u), 0);
@@ -829,7 +840,7 @@ function snapshot() {
   const e = peq();
   return {
     portfolio: { equity: e, pnl: e - P.start, maxDD: P.maxDD, halt: P.halt, today: (e - P.dayStart) / P.dayStart },
-    bar: TF_OF_BAR[CFG.bar], lev: CFG.lev, feed: feedName, eco: CFG.eco,
+    bar: TF_OF_BAR[CFG.bar], lev: CFG.lev, feed: feedName, eco: CFG.eco, venue: CFG.venue,
     calendar: { active: calendarBlock(), next: nextEvent() && { at: new Date(nextEvent().t).toISOString(), title: nextEvent().title }, loaded: cal.ok, ageMin: cal.fetchedAt ? Math.round((Date.now() - cal.fetchedAt) / 60000) : null },
     fng: mkt.fng, counters: P.counters, readiness: readiness(),
     symbols: CFG.symbols.map((s) => { const c = C[s], a = c.acct; return {
@@ -887,7 +898,7 @@ if (CFG.port > 0 && !args['telegram-setup']) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end('<!DOCTYPE html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="' + (CFG.eco ? 60 : 10) + '"><title>metyu portföy</title>' +
         '<body style="font:14px/1.5 system-ui;margin:16px auto;max-width:760px;padding:0 12px;background:#0e1316;color:#e6edef"><style>td,th{padding:5px 4px;border-bottom:1px solid #26343a;text-align:right}td:first-child,th:first-child{text-align:left}th{color:#8a9aa1;font-weight:500}a{color:#5cc8ff}</style>' +
-        '<h1 style="font-size:20px">metyu · portföy · sanal para</h1>' +
+        '<h1 style="font-size:20px">metyu · portföy · sanal para' + (s.venue === 'hyperliquid' ? ' · Hyperliquid kuralları' : '') + '</h1>' +
         '<p>Portföy: <b>' + esc(money(p.equity)) + '</b> · K/Z ' + esc((p.pnl >= 0 ? '+' : '') + money(p.pnl)) + ' · bugün ' + esc(pctS(p.today)) + ' · maks. düşüş ' + esc(pctS(p.maxDD)) + (p.halt ? ' · <b style="color:#ff6b6b">DURDU: ' + esc(p.halt) + '</b>' : '') + '</p>' +
         '<p>Ekonomi takvimi: ' + (s.calendar.active ? '<b style="color:#f2b84b">şu an yeni pozisyon yok — ' + esc(s.calendar.active) + '</b>' : s.calendar.next ? 'sıradaki ' + esc(s.calendar.next.title) + ' · ' + esc(ts(Date.parse(s.calendar.next.at))) : (s.calendar.loaded ? 'bu hafta kalan yüksek etkili veri yok' : 'yüklenemedi')) + ' · korku-açgözlülük: ' + (s.fng ?? '–') + ' · kaynak: ' + esc(s.feed || 'bağlanıyor') + '</p>' +
         '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><tr><th>Sembol</th><th>Fiyat</th><th>Alt hesap</th><th>Pozisyon</th><th>Model</th></tr>' +
@@ -909,6 +920,9 @@ for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { out('Kapanıyor
 if (!args['telegram-setup']) {
 if (HOSTED && DATA === DIR) out('UYARI: METYU_DATA_DIR ayarlı değil; barındırma ortamında program yeniden başlarsa hesap durumu sıfırlanır. Kalıcı disk bağlayıp METYU_DATA_DIR ile göster.');
 out('metyu runner başladı · ' + CFG.symbols.join(', ') + ' · ' + TF_OF_BAR[CFG.bar] + ' bar · ' + CFG.lev + 'x · işlem başına portföyün %' + E.num(CFG.riskPerTrade * 100, 0) + '\'i · sanal para' + (CFG.eco ? ' · tasarruf modu' : ''));
+// Exchange rules on every sub-account, saved or new (a saved account keeps its open position as it was).
+for (const s of CFG.symbols) if (CFG.venue === 'binance') { C[s].acct.venue = null; C[s].acct.fee = 0.0005; } else E.setVenue(C[s].acct, CFG.venue, s);
+out('Emir kuralları: ' + (CFG.venue === 'hyperliquid' ? 'Hyperliquid (ücret %0,045, adım ve 10 $ alt sınır, önce onun defteri ve fonlaması)' : 'genel (Binance)') + ' · sanal para, emir gönderilmez');
 connect(0); CFG.symbols.forEach((s) => seed(C[s])); pollFunding(); pollFng(); pollCalendar(); pollDepth();
 setInterval(pollDepth, CFG.eco ? 120000 : 30000);
 setInterval(pollFunding, CFG.eco ? 300000 : 60000); setInterval(pollFng, 30 * 60000); setInterval(pollCalendar, 3 * 3600e3);

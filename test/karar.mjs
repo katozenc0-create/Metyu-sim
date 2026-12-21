@@ -18,7 +18,7 @@ const STRATS = ['sma', 'momentum', 'meanrev', 'macd', 'rsi', 'sr'];
 const html = fs.readFileSync(path.join(ROOT, 'simulator.html'), 'utf8');
 const E = new Function(html.split('// ENGINE-START')[1].split('// ENGINE-END')[0] + '\nconst STRATS = ' + JSON.stringify(STRATS) + ';\n' +
   html.split('// SHARED-START')[1].split('// SHARED-END')[0].replace(/^[^\n]*\n/, '') +
-  '\nreturn { makeAccount, openPos, closePos, onTick, equity, walkForward, tStat, WF };')();
+  '\nreturn { makeAccount, setVenue, openPos, closePos, onTick, equity, walkForward, tStat, WF };')();
 
 let failed = 0;
 function check(name, ok, detail) { console.log((ok ? 'OK    ' : 'HATA  ') + name + (detail ? ' · ' + detail : '')); if (!ok) failed++; }
@@ -97,6 +97,28 @@ console.log('\n# 3. Gerçek bir eğilim içeren fiyatlar');
   }
   check('Gerçek eğilim bulunuyor ve güveniliyor', found === n, found + '/' + n);
   check('Gerçek eğilim en az yarısında güçlü kanıt düzeyine çıkıyor', strong >= Math.ceil(n / 2), strong + '/' + n);
+}
+
+// ---------- 1b. Exchange rules (Hyperliquid) ----------
+console.log('\n# 1b. Hyperliquid emir kuralları (sanal)');
+{
+  const dec = (x) => { const t = String(x); return t.includes('.') ? t.split('.')[1].length : 0; };
+  const a = E.makeAccount({ balance: 3333 }); a.book = null;
+  check('Hyperliquid kuralları kurulur (ücret %0,045)', E.setVenue(a, 'hyperliquid', 'BTCUSDT') && a.fee === 0.00045 && a.venue.szDec === 5);
+  E.openPos(a, 'long', 87123.4, 85234.56, 3);
+  check('BTC miktarı 5 ondalığa aşağı yuvarlanır', dec(a.pos.qty) <= 5 && a.pos.qty > 0, String(a.pos.qty));
+  check('Stop fiyatı en fazla 5 anlamlı basamak', a.pos.stop === 85235, String(a.pos.stop));
+  const s = E.makeAccount({ balance: 3333 }); s.book = null; E.setVenue(s, 'hyperliquid', 'SOLUSDT');
+  E.openPos(s, 'short', 151.2345, 158.98765, 3);
+  check('SOL stopu 5 anlamlı basamak ve en fazla 4 ondalık', s.pos.stop === 158.99 && dec(s.pos.qty) <= 2, s.pos.stop + ' · ' + s.pos.qty);
+  const t = E.makeAccount({ balance: 20, risk: 0.01 }); t.book = null; E.setVenue(t, 'hyperliquid', 'ETHUSDT');
+  check('10 $ altındaki emir reddedilir', throws(() => E.openPos(t, 'long', 3000, 2900, 3)) && !t.pos);
+  const u = E.makeAccount({ balance: 150, risk: 0.01 }); u.book = null; E.setVenue(u, 'hyperliquid', 'ETHUSDT');
+  E.openPos(u, 'long', 3000, 2700, 3, { tp: 1, frac: 0.5 }); const q0 = u.pos.qty;
+  E.onTick(u, 3400, 3401);
+  check('Alt sınırın altındaki kısmi kâr atlanır, pozisyon bütün kalır', u.pos && u.pos.qty === q0 && u.pos.tpDone, q0 + ' ETH ≈ ' + (q0 * 3400).toFixed(2) + ' $');
+  const b = E.makeAccount({ balance: 3333 }); b.book = null; E.openPos(b, 'long', 87123.4, 85234.56, 3);
+  check('Kural kurulmazsa eski genel model aynen çalışır', b.fee === 0.0005 && b.pos.stop === 85234.56);
 }
 
 // ---------- 4. Runner and a damaged state file ----------

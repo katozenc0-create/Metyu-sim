@@ -275,6 +275,28 @@ function makeAccount(o) {
     ddLimit: o.ddLimit != null ? o.ddLimit : 0.15,
     pos: null, last: null, halt: null, history: [], eqHist: [], dayStart: b, day: dayKey(Date.now()), events: [], peak: b, maxDD: 0, trades: 0, closed: [] };
 }
+// Exchange rules (optional, a.venue, set by setVenue): the paper account then trades by one venue's order rules.
+// Hyperliquid perps (from its docs, Dec 2026): taker fee 0.045% at the base tier; sizes rounded to the asset's
+// szDecimals; prices up to 5 significant figures and at most 6 - szDecimals decimals (integers always allowed);
+// orders under $10 are rejected. Funding there is hourly; the engine accrues it continuously, which is the same in sum.
+const VENUES = { hyperliquid: { name: 'Hyperliquid', fee: 0.00045, minUsd: 10, maxDec: 6, sz: { BTCUSDT: 5, ETHUSDT: 4, SOLUSDT: 2 } } };
+function setVenue(a, name, symbol) {
+  const v = VENUES[name];
+  if (!v || v.sz[symbol] == null) { a.venue = null; return false; }
+  a.venue = { key: name, name: v.name, minUsd: v.minUsd, szDec: v.sz[symbol], pxDec: v.maxDec - v.sz[symbol] };
+  a.fee = v.fee;
+  return true;
+}
+function venueQty(a, qty) {
+  if (!a.venue) return qty;
+  const k = Math.pow(10, a.venue.szDec);
+  return Math.floor(qty * k + 1e-9) / k; // round down: never more than the risk allows
+}
+function venuePx(a, px) {
+  if (!a.venue || !(px > 0) || Number.isInteger(px)) return px;
+  if (px >= 1e5) return Math.round(px);
+  return Number(Number(px.toPrecision(5)).toFixed(a.venue.pxDec));
+}
 const DAY_HALT = 'günlük zarar limiti';
 function dayKey(t) { const d = new Date(t); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); }
 // New calendar day (local time): the daily-loss baseline moves to current equity and a daily halt is lifted.
@@ -344,6 +366,7 @@ function openPos(a, side, entry, stop, lev, pm) {
   if (a.halt) throw new Error('İşlem durduruldu: ' + a.halt);
   if (a.pos) throw new Error('Zaten açık bir pozisyon var');
   if (!(lev >= 1 && lev <= a.maxLev)) throw new Error('Kaldıraç izin verilen aralığın dışında');
+  if (a.venue) stop = venuePx(a, stop); // a stop order must sit on the exchange's price grid
   if (side === 'long' ? stop >= entry : stop <= entry) throw new Error('Stop, giriş fiyatının zarar tarafında olmalı');
   const liq = side === 'long' ? entry * (1 - 1 / lev + a.mmr) : entry * (1 + 1 / lev - a.mmr);
   if (side === 'long' ? stop <= liq : stop >= liq) throw new Error('Stop likidasyon fiyatının ötesinde; kaldıracı düşür');
@@ -356,6 +379,11 @@ function openPos(a, side, entry, stop, lev, pm) {
   let sl = slipFor(a, side === 'long' ? 'buy' : 'sell', qty, entry);
   costs = qty * entry * (a.fee + sl);
   if (margin + costs > a.cash) { qty *= a.cash / (margin + costs); sl = slipFor(a, side === 'long' ? 'buy' : 'sell', qty, entry); margin = qty * entry / lev; costs = qty * entry * (a.fee + sl); }
+  if (a.venue) {
+    qty = venueQty(a, qty);
+    if (qty * entry < a.venue.minUsd) throw new Error(a.venue.name + ' en küçük emir değerinin (' + a.venue.minUsd + ' $) altında');
+    sl = slipFor(a, side === 'long' ? 'buy' : 'sell', qty, entry); margin = qty * entry / lev; costs = qty * entry * (a.fee + sl);
+  }
   if (!(qty > 0)) throw new Error('Sanal bakiye yetersiz');
   a.cash -= margin + costs;
   a.pos = { side: side, qty: qty, entry: entry, stop: stop, r0: qty * Math.abs(entry - stop), lev: lev, margin: margin, liq: liq, costs: costs, slipIn: sl, funding: 0, fundT: clockOf(a), tOpen: clockOf(a),
@@ -409,13 +437,19 @@ function manage(a, mark) {
   const long = p.side === 'long', gain = (long ? mark - p.entry : p.entry - mark) / p.r0;
   p.best = long ? Math.max(p.best, mark) : Math.min(p.best, mark);
   if (pm.act && (long ? p.best - p.entry : p.entry - p.best) >= pm.act * p.r0) {
-    const ns = long ? p.best - pm.dist * p.r0 : p.best + pm.dist * p.r0;
+    const ns = venuePx(a, long ? p.best - pm.dist * p.r0 : p.best + pm.dist * p.r0);
     if (long ? ns > p.stop : ns < p.stop) { p.stop = ns; if (!p.trailing) { p.trailing = true; log(a, 'Takip eden stop devrede: ' + num(ns, 4)); } }
   }
   if (pm.tp && !p.tpDone && gain >= pm.tp) partialClose(a, mark, pm.frac || 0.5);
 }
 function partialClose(a, price, frac) {
-  const p = a.pos, q = p.qty * frac;
+  const p = a.pos;
+  let q = p.qty * frac;
+  if (a.venue) {
+    q = venueQty(a, q);
+    if (q * price < a.venue.minUsd || q >= p.qty) { p.tpDone = true; log(a, 'Kısmi kâr atlandı: parça ' + a.venue.name + ' en küçük emir değerinin altında'); return; }
+    frac = q / p.qty;
+  }
   const gross = p.side === 'long' ? q * (price - p.entry) : q * (p.entry - price);
   const sl = slipFor(a, p.side === 'long' ? 'sell' : 'buy', q, price);
   const m = p.margin * frac, cst = p.costs * frac, fnd = (p.funding || 0) * frac;
