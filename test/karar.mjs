@@ -18,7 +18,7 @@ const STRATS = ['sma', 'momentum', 'meanrev', 'macd', 'rsi', 'sr'];
 const html = fs.readFileSync(path.join(ROOT, 'simulator.html'), 'utf8');
 const E = new Function(html.split('// ENGINE-START')[1].split('// ENGINE-END')[0] + '\nconst STRATS = ' + JSON.stringify(STRATS) + ';\n' +
   html.split('// SHARED-START')[1].split('// SHARED-END')[0].replace(/^[^\n]*\n/, '') +
-  '\nreturn { makeAccount, setVenue, openPos, closePos, onTick, equity, walkForward, tStat, WF };')();
+  '\nreturn { makeAccount, setVenue, openPos, closePos, onTick, equity, walkForward, tStat, WF, macroRegime, macroEvents, filterBlocks, filterKey, FILTER_SETS, alignEvents, MACRO_LAG };')();
 
 let failed = 0;
 function check(name, ok, detail) { console.log((ok ? 'OK    ' : 'HATA  ') + name + (detail ? ' · ' + detail : '')); if (!ok) failed++; }
@@ -53,6 +53,27 @@ console.log('\n# 1. Risk kuralları');
   for (let i = 0; i < 6 && !a.halt; i++) { E.openPos(a, 'long', px, px * 0.99, 5); px *= 0.989; E.onTick(a, px, px * 1.0001); }
   check('Zirveden %15 düşüşte hesap kilitlenir', a.halt === 'maksimum düşüş limiti' && throws(() => E.openPos(a, 'long', px, px * 0.99, 3)), 'düşüş ' + pct(a.maxDD));
 }
+// Global risk appetite (macro) filter: regime rules, publication lag, and what it blocks.
+{
+  const ok = E.macroRegime(32, null, 5000, 4800) === 'off' && E.macroRegime(20, 14, 5000, 4800) === 'off' &&
+    E.macroRegime(23, null, 4700, 4800) === 'off' && E.macroRegime(23, null, 4900, 4800) === 'neutral' &&
+    E.macroRegime(15, 15, 4900, 4800) === 'on' && E.macroRegime(15, null, null, null) === 'neutral' && E.macroRegime(null) === null;
+  check('Küresel rejim kuralları (VIX, S&P 500 ortalaması)', ok);
+  const off = { r: 'off', vix: 35 }, on = { r: 'on', vix: 13 }, fl = { macro: true };
+  check('Makro filtre: riskten kaçışta long, sakin yükselişte short açılmaz; veri yoksa engellemez',
+    !!E.filterBlocks('long', fl, { macro: off }) && !E.filterBlocks('short', fl, { macro: off }) && !!E.filterBlocks('short', fl, { macro: on }) &&
+    !E.filterBlocks('long', fl, { macro: on }) && !E.filterBlocks('long', fl, { macro: null }) && !E.filterBlocks('long', {}, { macro: off }));
+  check('Makro filtre öğrenicinin aday listesinde', E.FILTER_SETS.some((x) => E.filterKey(x) === 'M'));
+  const day = (i) => new Date(Date.UTC(2024, 0, 1) + i * 86400e3).toISOString().slice(0, 10);
+  const vix = [], spx = [];
+  for (let i = 0; i < 260; i++) { vix.push({ d: day(i), t: Date.parse(day(i) + 'T00:00:00Z'), v: i < 250 ? 15 : 40 }); spx.push({ d: day(i), t: Date.parse(day(i) + 'T00:00:00Z'), v: 100 + i }); }
+  const ev = E.macroEvents(vix, spx), first = ev.find((e) => e.v.r === 'off');
+  // A close dated D must not be usable before D+1 06:00 UTC (no look-ahead in learning).
+  const c4 = []; for (let i = 0; i < 260 * 6; i++) c4.push({ t: Date.UTC(2024, 0, 1) + i * 14400e3 });
+  const al = E.alignEvents(c4, 14400e3, ev), iOff = al.findIndex((x) => x && x.r === 'off');
+  check('Makro veri yayımlanmadan kullanılmaz (bir gün gecikme)', first && first.t === Date.parse(day(250) + 'T00:00:00Z') + E.MACRO_LAG &&
+    c4[iOff].t + 14400e3 >= first.t && c4[iOff - 1].t + 14400e3 < first.t && ev[199].v.r === 'on' && ev[198].v.r === 'neutral');
+}
 check('t istatistiği doğru hesaplanıyor', Math.abs(E.tStat([1, 2, 3]) - 3.4641) < 1e-3 && E.tStat([5]) === 0 && E.tStat([2, 2, 2]) === 0);
 
 // ---------- Synthetic prices ----------
@@ -61,7 +82,7 @@ function rng(seed) { let a = seed >>> 0; return () => { a |= 0; a = a + 0x6D2B79
 // trend is added to the returns (something real to learn). Funding and the sentiment index are random too.
 function series(seed, n, trend) {
   const r = rng(seed), g = () => Math.sqrt(-2 * Math.log(r() || 1e-12)) * Math.cos(2 * Math.PI * r());
-  const out = [], fund = [], fng = []; let p = 100, v = 0.012, f = 0.0001, fg = 50, tr = 0, t = Date.UTC(2024, 0, 1);
+  const out = [], fund = [], fng = [], macro = []; let p = 100, v = 0.012, f = 0.0001, fg = 50, vx = 18, tr = 0, t = Date.UTC(2024, 0, 1);
   for (let i = 0; i < n; i++) {
     v = Math.max(0.004, Math.min(0.04, v * Math.exp(0.15 * g()) * 0.98 + 0.012 * 0.02));
     tr = 0.97 * tr + 0.0012 * g();
@@ -70,10 +91,13 @@ function series(seed, n, trend) {
     out.push({ t, o, h, l, c: p }); t += 14400e3;
     f = f * 0.97 + 0.0001 * 0.03 + 0.00006 * g(); fund.push(f);
     fg = Math.max(5, Math.min(95, fg + 3 * g())); fng.push(fg);
+    // Macro regime unrelated to the prices: a filter on it must not look useful to the learner.
+    vx = Math.max(10, Math.min(60, vx + 0.02 * (18 - vx) + 0.6 * g()));
+    macro.push({ r: E.macroRegime(vx, null, 100, vx < 20 ? 90 : 110), vix: vx });
   }
-  return { out, fund, fng };
+  return { out, fund, fng, macro };
 }
-const learn = (d) => E.walkForward(d.out, 3, 14400e3, null, { fund: d.fund, fng: d.fng, depthUsd: 6e6 });
+const learn = (d) => E.walkForward(d.out, 3, 14400e3, null, { fund: d.fund, fng: d.fng, macro: d.macro, depthUsd: 6e6 });
 
 // ---------- 2. No edge ----------
 console.log('\n# 2. Öğrenilecek bir şey olmayan (rastgele) fiyatlar');

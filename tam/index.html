@@ -696,13 +696,34 @@ function pmLabel(pm) {
 // Contrarian crowding checks, applied only when opening a position:
 //  funding: don't go long when longs are paying a lot (crowded), nor short when shorts are.
 //  fng (Fear & Greed index 0–100): don't go long in extreme greed, nor short in extreme fear.
+//  macro (global risk appetite, see macroRegime): don't go long in a risk-off stress, nor short in a calm uptrend.
 // Missing data never blocks. Whether a filter is used at all is decided by the learner on unseen data.
-const FILTER = { fundHi: 0.0005, fundLo: -0.0003, fngHi: 80, fngLo: 20 };
-const FILTER_SETS = [{}, { funding: true }, { fng: true }, { funding: true, fng: true }];
-function filterKey(fl) { return ((fl && fl.funding ? 'F' : '') + (fl && fl.fng ? 'G' : '')) || '-'; }
+// Thresholds are common market conventions, fixed rather than tuned, so they add no hidden search to the learner.
+const FILTER = { fundHi: 0.0005, fundLo: -0.0003, fngHi: 80, fngLo: 20, vixHi: 30, vixSpike: 1.4, vixStress: 22, vixCalm: 16 };
+const FILTER_SETS = [{}, { funding: true }, { fng: true }, { funding: true, fng: true }, { macro: true }];
+function filterKey(fl) { return ((fl && fl.funding ? 'F' : '') + (fl && fl.fng ? 'G' : '') + (fl && fl.macro ? 'M' : '')) || '-'; }
 function filterLabel(fl) {
-  const k = filterKey(fl);
-  return k === '-' ? 'filtresiz' : k === 'F' ? 'fonlama filtresi' : k === 'G' ? 'korku-açgözlülük filtresi' : 'fonlama + korku-açgözlülük filtresi';
+  const parts = [];
+  if (fl && fl.funding) parts.push('fonlama');
+  if (fl && fl.fng) parts.push('korku-açgözlülük');
+  if (fl && fl.macro) parts.push('küresel risk iştahı');
+  return parts.length ? parts.join(' + ') + ' filtresi' : 'filtresiz';
+}
+// Global risk regime from US equity volatility (VIX) and the S&P 500 trend, on daily closes:
+//  'off': stress — VIX ≥ 30, or VIX up 40%+ in 5 sessions, or VIX ≥ 22 with the S&P 500 below its 200-day average;
+//  'on': calm uptrend — VIX ≤ 16 and the S&P 500 above its 200-day average; otherwise 'neutral'.
+// Since 2020 crypto has mostly moved with equity risk appetite (sell-offs in March 2020, 2022, August 2024).
+function macroRegime(vix, vix5, spx, spxMa) {
+  if (!(vix > 0)) return null;
+  const below = spx > 0 && spxMa > 0 ? spx < spxMa : null;
+  if (vix >= FILTER.vixHi || (vix5 > 0 && vix / vix5 >= FILTER.vixSpike) || (vix >= FILTER.vixStress && below === true)) return 'off';
+  if (vix <= FILTER.vixCalm && below === false) return 'on';
+  return 'neutral';
+}
+const MACRO_TR = { off: 'riskten kaçış', on: 'sakin yükseliş', neutral: 'nötr' };
+function macroText(m) {
+  if (!m || !m.r) return null;
+  return MACRO_TR[m.r] + ' · VIX ' + num(m.vix, 1) + (m.spx && m.ma ? ' · S&P 500 200 günlük ortalamanın ' + (m.spx >= m.ma ? 'üstünde' : 'altında') : '');
 }
 function filterBlocks(side, fl, ctx) {
   if (!fl || !side || !ctx) return null;
@@ -713,6 +734,10 @@ function filterBlocks(side, fl, ctx) {
   if (fl.fng && ctx.fng != null) {
     if (side === 'long' && ctx.fng >= FILTER.fngHi) return 'aşırı açgözlülük';
     if (side === 'short' && ctx.fng <= FILTER.fngLo) return 'aşırı korku';
+  }
+  if (fl.macro && ctx.macro && ctx.macro.r) {
+    if (side === 'long' && ctx.macro.r === 'off') return 'küresel piyasada riskten kaçış (VIX ' + num(ctx.macro.vix, 1) + ')';
+    if (side === 'short' && ctx.macro.r === 'on') return 'küresel piyasa sakin ve yükselişte (VIX ' + num(ctx.macro.vix, 1) + ')';
   }
   return null;
 }
@@ -1043,7 +1068,7 @@ function runAgents() {
   if (blocked && sg.side !== blocked) blocked = null;
   if (acct.pos && sg.side !== acct.pos.side) closePos(acct, fillPrice(acct.pos.side, true), 'Sinyal ile');
   const fl = modelActive() && model.chosen ? model.chosen.filters : null;
-  const veto = !acct.pos && sg.side && sg.side !== blocked ? filterBlocks(sg.side, fl, { funding: md.funding, fng: md.fng }) : null;
+  const veto = !acct.pos && sg.side && sg.side !== blocked ? filterBlocks(sg.side, fl, { funding: md.funding, fng: md.fng, macro: md.macro }) : null;
   if (veto) { health.filterSkips = (health.filterSkips || 0) + 1; if (health.lastVeto !== veto) { health.lastVeto = veto; log(acct, (sg.side === 'long' ? 'AL' : 'SAT') + ' sinyali filtrelendi: ' + veto); } }
   else if (!acct.pos) health.lastVeto = null;
   if (!acct.pos && sg.side && sg.side !== blocked && !acct.halt && !wide && !veto) {
@@ -1427,11 +1452,47 @@ function alignEvents(candles, tfMs, ev) {
   }
   return out;
 }
+// Global risk appetite: daily VIX and S&P 500 closes from FRED (St. Louis Fed, no key). A close dated D is used from
+// D+1 06:00 UTC, after it has been published, so the learner never sees it earlier than the live agent would.
+const MACRO_LAG = 30 * 3600e3;
+function fetchFredCsv(id, fromDay) {
+  return fetch('https://fred.stlouisfed.org/graph/fredgraph.csv?id=' + id + '&cosd=' + fromDay).then(function (r) {
+    if (!r.ok) throw new Error('HTTP ' + r.status); return r.text();
+  }).then(function (txt) {
+    const out = [];
+    txt.split('\n').slice(1).forEach(function (line) {
+      const p = line.trim().split(','), v = +p[1], t = Date.parse(p[0] + 'T00:00:00Z');
+      if (p[1] && p[1] !== '.' && v > 0 && isFinite(t)) out.push({ d: p[0], t: t, v: v });
+    });
+    return out.sort(function (a, b) { return a.t - b.t; });
+  });
+}
+// vix, spx: ascending [{d, t, v}]. Returns ascending [{t, v: {r, vix, spx, ma}}]; spx may be empty (VIX-only regime).
+function macroEvents(vix, spx) {
+  const sp = {}, q = []; let sum = 0;
+  (spx || []).forEach(function (r) { q.push(r.v); sum += r.v; if (q.length > 200) sum -= q.shift(); sp[r.d] = { v: r.v, ma: q.length === 200 ? sum / 200 : null }; });
+  let last = {};
+  const out = [];
+  vix.forEach(function (r, i) {
+    if (sp[r.d]) last = sp[r.d];
+    const reg = macroRegime(r.v, i >= 5 ? vix[i - 5].v : null, last.v, last.ma);
+    if (reg) out.push({ t: r.t + MACRO_LAG, v: { r: reg, vix: r.v, spx: last.v || null, ma: last.ma || null } });
+  });
+  return out;
+}
+function fetchMacroHist(from) {
+  const day = new Date(from - 400 * 86400e3).toISOString().slice(0, 10); // 200 trading days before `from` for the average
+  return Promise.all([fetchFredCsv('VIXCLS', day), fetchFredCsv('SP500', day).catch(function () { return []; })]).then(function (r) {
+    const ev = macroEvents(r[0], r[1]);
+    return ev.length ? { ev: ev, src: 'FRED (VIX' + (r[1].length ? ', S&P 500' : '') + ')' } : null;
+  }).catch(function () { return null; });
+}
 function fetchMarketHistory(symbol, candles, tfMs) {
   const from = candles[0].t - 8 * 3600e3, to = candles[candles.length - 1].t + tfMs;
-  return Promise.all([fetchFundingHist(symbol, from, to), fetchFngHist()]).then(function (r) {
+  return Promise.all([fetchFundingHist(symbol, from, to), fetchFngHist(), fetchMacroHist(from)]).then(function (r) {
     return { fund: alignEvents(candles, tfMs, r[0] && r[0].ev), fng: alignEvents(candles, tfMs, r[1] && r[1].ev),
-      fundSrc: r[0] && r[0].src, fngSrc: r[1] && r[1].src };
+      macro: alignEvents(candles, tfMs, r[2] && r[2].ev),
+      fundSrc: r[0] && r[0].src, fngSrc: r[1] && r[1].src, macroSrc: r[2] && r[2].src };
   });
 }
 // One strategy over the candles. Inside each candle the price walks open → low → high → close (or open → high →
@@ -1439,7 +1500,7 @@ function fetchMarketHistory(symbol, candles, tfMs) {
 // fill at the close, like the live agent at the end of each bar.
 // prm: strategy settings (defaults if omitted). tradeFrom: candles before this index only warm the strategy up
 // (its indicators and state) — no trades, no equity curve — so a test window starts with a warmed-up strategy.
-// ext (optional): { fund, fng, filters } — per-candle funding rate (per 8 h) and Fear & Greed value aligned to
+// ext (optional): { fund, fng, macro, filters } — per-candle funding rate (per 8 h), Fear & Greed and macro regime aligned to
 // `candles`, and the filters to apply when opening.
 function backtest(name, candles, lev, tfMs, prm, tradeFrom, ext) {
   tradeFrom = tradeFrom || 0;
@@ -1480,7 +1541,7 @@ function backtest(name, candles, lev, tfMs, prm, tradeFrom, ext) {
       if (live) {
         if (blockedB && sg.side !== blockedB) blockedB = null;
         if (a.pos && sg.side !== a.pos.side) closePos(a, a.pos.side === 'long' ? bid : ask, 'Sinyal ile');
-        const veto = ext && ext.filters ? filterBlocks(sg.side, ext.filters, { funding: ext.fund ? ext.fund[i] : null, fng: ext.fng ? ext.fng[i] : null }) : null;
+        const veto = ext && ext.filters ? filterBlocks(sg.side, ext.filters, { funding: ext.fund ? ext.fund[i] : null, fng: ext.fng ? ext.fng[i] : null, macro: ext.macro ? ext.macro[i] : null }) : null;
         if (!a.pos && sg.side && sg.side !== blockedB && !a.halt && !veto) {
           try { openPos(a, sg.side, sg.side === 'long' ? ask : bid, sg.stop, lev, ext && ext.pm); lastB = sg.side; } catch (e) { /* refused by risk rules */ }
         }
@@ -1514,7 +1575,7 @@ function tStat(x) {
 function trainScore(r) { return r.n < WF.minTrainTrades ? -Infinity : r.ret / Math.max(r.maxDD, 0.02); }
 function sliceExt(ext, a, b, filters) {
   if (!ext) return filters ? { filters: filters } : null;
-  return { fund: ext.fund ? ext.fund.slice(a, b) : null, fng: ext.fng ? ext.fng.slice(a, b) : null, filters: filters || null, depthUsd: ext.depthUsd || 0, pm: null };
+  return { fund: ext.fund ? ext.fund.slice(a, b) : null, fng: ext.fng ? ext.fng.slice(a, b) : null, macro: ext.macro ? ext.macro.slice(a, b) : null, filters: filters || null, depthUsd: ext.depthUsd || 0, pm: null };
 }
 function pickParams(name, candles, lev, tfMs, from, to, ext) {
   // Training window [from, to) with WF.pad warm-up candles before it. Settings are picked without filters.
@@ -1557,7 +1618,7 @@ function trusted(o) { return o.n >= WF.minOosTrades && o.ret > 0 && o.pf >= WF.m
 // so it has to clear a higher bar.
 function trustedVote(o) { return trusted(o) && o.pf >= WF.votePf && o.posFolds >= WF.votePosFolds; }
 // Runs in small slices so the page (and the live agent) keep running. onProgress(done, total).
-// ext (optional): { fund, fng } aligned to candles. Each filter set with data is tested on the same unseen windows;
+// ext (optional): { fund, fng, macro } aligned to candles. Each filter set with data is tested on the same unseen windows;
 // a filter is kept only if the strategy stays trusted with it and its return/drawdown improves by 10%+ over no filter.
 // Pick among variants (filters, or position management) measured on the same unseen windows. A variant replaces the
 // base only if the strategy stays trusted with it, it beats the base in most windows where they differ (and wins at
@@ -1579,7 +1640,7 @@ function pickVariant(baseKey, runsByKey, keys) {
   return { adoptKey: adopt.key, adoptO: adopt.o, baseO: base.o,
     evals: evals.map(function (e) { return { key: e.key, ret: e.o.ret, n: e.o.n, pf: e.o.pf, maxDD: e.o.maxDD, posFolds: e.o.posFolds, foldWins: e.foldWins, foldLosses: e.foldLosses }; }) };
 }
-// ext (optional): { fund, fng, depthUsd } aligned to candles. Stages, all on the same unseen windows:
+// ext (optional): { fund, fng, macro, depthUsd } aligned to candles. Stages, all on the same unseen windows:
 //  1. each strategy's settings are picked on each training window;
 //  2. filter sets (with data) are compared and one may be kept;
 //  3. position-management variants are compared on top of the kept filter, and one may be kept;
@@ -1588,7 +1649,7 @@ function walkForward(candles, lev, tfMs, onProgress, ext) {
   const N = candles.length, usable = N - WF.pad;
   const trainLen = Math.floor(usable * WF.trainFrac), testLen = Math.floor((usable - trainLen) / WF.folds);
   if (testLen < 30) return Promise.reject(new Error('öğrenmek için mum sayısı az'));
-  const sets = FILTER_SETS.filter(function (fl) { return (!fl.funding || (ext && ext.fund)) && (!fl.fng || (ext && ext.fng)); });
+  const sets = FILTER_SETS.filter(function (fl) { return (!fl.funding || (ext && ext.fund)) && (!fl.fng || (ext && ext.fng)) && (!fl.macro || (ext && ext.macro)); });
   const pms = PM_SETS.filter(function (x) { return x; });
   const jobs = [];
   STRATS.forEach(function (name) { for (let f = 0; f < WF.folds; f++) jobs.push({ name: name, f: f }); });
@@ -1826,15 +1887,16 @@ function learn(reason) {
     $('lnStatus').textContent = 'Fonlama ve korku-açgözlülük geçmişi alınıyor…';
     return fetchMarketHistory(symbol, c, TF_MS[tf]).then(function (mh) {
       return walkForward(c, lev, TF_MS[tf], function (d, t) { $('lnStatus').textContent = 'Öğreniyor… %' + Math.round(d / t * 100) + ' (' + d + '/' + t + ' dilim)'; },
-        { fund: mh.fund, fng: mh.fng, depthUsd: md.depthUsd || DEPTH_DEFAULT[symbol] || 0 })
+        { fund: mh.fund, fng: mh.fng, macro: mh.macro, depthUsd: md.depthUsd || DEPTH_DEFAULT[symbol] || 0 })
         .then(function (wf) { return { wf: wf, venue: res.venue, mh: mh }; });
     });
   }).then(function (x) {
     if (symbol !== sym) throw new Error('öğrenirken sembol değişti');
     const prev = model, wf = x.wf;
+    if (x.mh.macro) md.macro = x.mh.macro[x.mh.macro.length - 1] || md.macro; // daily data: the latest learned value is current enough
     model = { tf: tf, n: n, sym: symbol, lev: lev, venue: x.venue, learnedAt: Date.now(), span: wf.span,
       results: wf.results.map(function (r) { return { name: r.name, prm: r.prm, ok: r.ok, weak: r.weak, oos: r.oos, base: r.base, filters: r.filters, filterEval: r.filterEval, pm: r.pm, pmEval: r.pmEval, plain: { ret: r.plain.ret, n: r.plain.n }, windowsWithVote: r.windowsWithVote }; }),
-      data: { funding: x.mh.fundSrc || null, fng: x.mh.fngSrc || null },
+      data: { funding: x.mh.fundSrc || null, fng: x.mh.fngSrc || null, macro: x.mh.macroSrc || null },
       chosen: wf.chosen, use: prev ? prev.use && prev.sym === symbol : false, auto: $('lnAuto').checked, lastTry: Date.now(),
       appliedAt: prev && prev.appliedAt, peakEq: prev && prev.peakEq };
     const was = prev && prev.chosen ? modelDesc(prev.chosen) : 'bekleme';
@@ -1915,7 +1977,7 @@ function renderLearn() {
   const age = Math.round((Date.now() - model.learnedAt) / 60000);
   const fe = model.chosen && model.chosen.filters ? (model.results.find(function (r) { return r.name === model.chosen.name; }) || {}).filterEval : null;
   const fRow = fe ? fe.find(function (e) { return e.key === filterKey(model.chosen.filters); }) : null;
-  const dataLine = model.data ? 'Piyasa verisi: fonlama ' + (model.data.funding || 'alınamadı') + ', korku-açgözlülük ' + (model.data.fng || 'alınamadı') + '. ' : '';
+  const dataLine = model.data ? 'Piyasa verisi: fonlama ' + (model.data.funding || 'alınamadı') + ', korku-açgözlülük ' + (model.data.fng || 'alınamadı') + ', küresel risk ' + (model.data.macro || 'alınamadı') + '. ' : '';
   $('lnVerdict').textContent = dataLine + (model.chosen
     ? 'Seçilen: ' + modelDesc(model.chosen) + '. ' + (fRow ? 'Filtre, görmediği ' + model.span.folds + ' dilimin ' + fRow.foldWins + '\'inde filtresizden iyi, ' + fRow.foldLosses + '\'inde kötü çıktığı için benimsendi. ' : '')
     : 'Hiçbir strateji görmediği veride güven eşiğini geçemedi; model kullanılırsa ajan yeni işlem açmaz. Bu kötü bir sonuç değil: avantaj yokken işlem yapmamak para kaybettirmez. ') +
@@ -1936,7 +1998,7 @@ function renderLearn() {
 // ---------- Live market data: funding, open interest, Fear & Greed, large trades ----------
 // var, not let: resetShadows() runs during start-up, before this point, and reads it through applyLiveFunding().
 var md = { funding: null, fundSrc: null, nextFunding: null, oi: null, oiUsd: null, oiChg: null, oiSamples: [], fundT: 0,
-  fng: null, fngLabel: null, fngT: 0, whales: [], whaleSrc: null, whaleT: 0, err: {} };
+  fng: null, fngLabel: null, fngT: 0, macro: null, whales: [], whaleSrc: null, whaleT: 0, err: {} };
 const FNG_TR = { 'Extreme Fear': 'aşırı korku', 'Fear': 'korku', 'Neutral': 'nötr', 'Greed': 'açgözlülük', 'Extreme Greed': 'aşırı açgözlülük' };
 const WHALE_USD = { BTCUSDT: 500000, ETHUSDT: 250000, SOLUSDT: 100000 };
 // Every account pays the exchange's current funding (default 0.01% / 8 h until it is known).
@@ -2083,6 +2145,7 @@ function renderMarket() {
     rows.push(['Açık pozisyon', usdShort(md.oiUsd) + (md.oiChg != null ? ' · 1 saatte ' + (md.oiChg >= 0 ? '+' : '') + pct(md.oiChg, 2) : ''), '']);
   } else rows.push(['Fonlama / açık pozisyon', md.err.funding ? 'alınamadı' : 'yükleniyor…', '']);
   rows.push(['Derinlik (±%1)', md.depthUsd ? usdShort(md.depthBid) + ' alış · ' + usdShort(md.depthAsk) + ' satış' : (md.err.depth ? 'alınamadı' : 'yükleniyor…'), '']);
+  rows.push(['Küresel risk iştahı', macroText(md.macro) || 'öğrenmeden sonra (FRED)', md.macro && md.macro.r === 'off' ? 'warn' : '']);
   rows.push(['Korku-açgözlülük', md.fng != null ? md.fng + ' · ' + md.fngLabel : (md.err.fng ? 'alınamadı' : 'yükleniyor…'), md.fng != null && (md.fng >= FILTER.fngHi || md.fng <= FILTER.fngLo) ? 'warn' : '']);
   const f15 = whaleFlow(15 * 60e3), f60 = whaleFlow(3600e3);
   rows.push(['Balina akışı 15 dk', md.whaleSrc ? usdShort(f15.net) + ' net (' + usdShort(f15.buy) + ' alış / ' + usdShort(f15.sell) + ' satış)' : '—', md.whaleSrc ? (f15.net > 0 ? 'up' : f15.net < 0 ? 'down' : '') : '']);

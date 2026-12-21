@@ -81,7 +81,7 @@ function loadEngine(file) {
   const code = eng.split('// ENGINE-END')[0] + '\nconst STRATS = ' + JSON.stringify(STRATS) + ';\n' +
     shared.split('// SHARED-END')[0].replace(/^[^\n]*\n/, '') +
     '\nreturn { makeAccount, setVenue, openPos, closePos, onTick, equity, signalFor, warmFor, describeParams, filterBlocks, filterLabel,' +
-    ' fetchCandles, fetchMarketHistory, walkForward, DAY_HALT, num, dayKey, DEPTH_DEFAULT, pmLabel };';
+    ' fetchCandles, fetchMarketHistory, fetchMacroHist, macroText, walkForward, DAY_HALT, num, dayKey, DEPTH_DEFAULT, pmLabel };';
   return new Function(code)();
 }
 const E = loadEngine(CFG.html);
@@ -376,7 +376,7 @@ function agent(c) {
   else if (calendarBlock()) { veto = 'ekonomi takvimi: ' + calendarBlock(); kind = 'calendar'; }
   else if (CFG.symbols.filter((s) => s !== c.sym && C[s].acct.pos && C[s].acct.pos.side === sg.side).length >= CFG.maxSameSide) {
     veto = 'aynı yönde zaten ' + CFG.maxSameSide + ' pozisyon açık (semboller birlikte hareket eder)'; kind = 'sameSide';
-  } else { const f = E.filterBlocks(sg.side, m.chosen.filters, { funding: c.funding, fng: mkt.fng }); if (f) { veto = f; kind = 'filter'; } }
+  } else { const f = E.filterBlocks(sg.side, m.chosen.filters, { funding: c.funding, fng: mkt.fng, macro: macroNow() }); if (f) { veto = f; kind = 'filter'; } }
   if (veto) {
     if (kind !== 'halt' && c.vetoLast !== veto) P.counters[kind] = (P.counters[kind] || 0) + 1;
     if (c.vetoLast !== veto) { c.vetoLast = veto; note(c, (sg.side === 'long' ? 'AL' : 'SAT') + ' sinyali uygulanmadı: ' + veto); }
@@ -434,7 +434,7 @@ function seed(c, actFor) {
 }
 
 // ---------- Market data: funding per symbol (charged to each sub-account) and Fear & Greed ----------
-const mkt = { fng: null, fundSrc: null, t: 0 };
+const mkt = { fng: null, fundSrc: null, t: 0, macro: null };
 const HL_FIRST = CFG.venue === 'hyperliquid'; // the venue's own book and funding first, the other as fallback
 function pollFunding() {
   const bin = () => fetch('https://fapi.binance.com/fapi/v1/premiumIndex').then((r) => r.json()).then((rows) => {
@@ -473,6 +473,19 @@ function pollDepth() {
       }).catch(() => { /* keep the last book until it is too old */ })
       .finally(() => { if (c.bookT && Date.now() - c.bookT > (CFG.eco ? 300000 : 120000)) c.acct.book = null; });
   }
+}
+// Global risk appetite (VIX + S&P 500 trend, daily, FRED): the value in force now, as the learner saw it in history.
+// Older than 5 days (feed down past a long weekend) counts as missing, and missing data never blocks.
+function macroNow() { return mkt.macro && Date.now() - mkt.macro.t < 5 * 86400e3 ? mkt.macro.v : null; }
+function pollMacro() {
+  E.fetchMacroHist(Date.now()).then((x) => {
+    if (!x) return;
+    const cur = x.ev.filter((e) => e.t <= Date.now()).pop();
+    if (!cur) return;
+    const was = mkt.macro && mkt.macro.v.r;
+    mkt.macro = cur;
+    if (was && was !== cur.v.r) tg('Küresel risk iştahı değişti: ' + E.macroText(cur.v), true);
+  }).catch(() => { /* keep the last value until it is too old */ });
 }
 function pollFng() {
   fetch('https://api.alternative.me/fng/?limit=1&format=json').then((r) => r.json())
@@ -520,7 +533,7 @@ function learn(c, why) {
   E.fetchCandles(c.sym, tf, CFG.learnBars).then((res) => {
     const k = res.candles.filter((x) => x.c > 0 && x.h >= x.l);
     if (k.length < 1000) throw new Error('yeterli mum gelmedi (' + k.length + ')');
-    return E.fetchMarketHistory(c.sym, k, tfMs).then((mh) => E.walkForward(k, CFG.lev, tfMs, null, { fund: mh.fund, fng: mh.fng, depthUsd: c.depthUsd || E.DEPTH_DEFAULT[c.sym] || 0 }).then((wf) => ({ wf, mh, venue: res.venue })));
+    return E.fetchMarketHistory(c.sym, k, tfMs).then((mh) => E.walkForward(k, CFG.lev, tfMs, null, { fund: mh.fund, fng: mh.fng, macro: mh.macro, depthUsd: c.depthUsd || E.DEPTH_DEFAULT[c.sym] || 0 }).then((wf) => ({ wf, mh, venue: res.venue })));
   }).then(({ wf, mh, venue }) => {
     // Quarantine: a model that was dropped for failing live is not taken back right away, however good its history looks.
     if (c.ban && c.ban.until <= Date.now()) c.ban = null;
@@ -532,7 +545,7 @@ function learn(c, why) {
     }
     c.model = { tf, lev: CFG.lev, venue, learnedAt: Date.now(), chosen: wf.chosen, span: wf.span,
       results: wf.results.map((r) => ({ name: r.name, ok: r.ok, strong: !!r.strong, t: r.oos.t, prm: r.prm, filters: r.filters, pm: r.pm, ret: r.oos.ret, n: r.oos.n, pf: r.oos.pf, dd: r.oos.maxDD })),
-      data: { funding: mh.fundSrc || null, fng: mh.fngSrc || null }, appliedAt: Date.now(), peakEq: E.equity(c.acct),
+      data: { funding: mh.fundSrc || null, fng: mh.fngSrc || null, macro: mh.macroSrc || null }, appliedAt: Date.now(), peakEq: E.equity(c.acct),
       history: ((prev && prev.history) || []).concat([{ t: Date.now(), why, chosen: wf.chosen ? desc(wf.chosen) : null }]).slice(-50) };
     rebuildState(c);
     note(c, 'Model: ' + (prev ? desc(prev.chosen) + ' → ' : '') + desc(wf.chosen));
@@ -763,7 +776,7 @@ if (args['report-now']) {
   process.exit(0);
 }
 
-// ---------- Daily training (egitim/gunluk.mjs): market data + labelled trade journal, once a day ----------
+// ---------- Daily training (egitim/gunluk.mjs): market data, trade journal, error analysis, 90-day retraining; once a day ----------
 // Runs in a child process at 21:10 UTC (00:10 Istanbul) for the previous UTC day, using this runner's own trade file.
 // Output stays on the data volume (egitim-verisi/) and is shown on the status page. Skipped if the script is absent.
 const TRAIN_SCRIPT = path.join(DIR, 'egitim', 'gunluk.mjs');
@@ -778,10 +791,11 @@ function trainCheck(force) {
   if (!force && last && last.gun === day) return;
   trainBusy = true; fs.mkdirSync(CFG.trainDir, { recursive: true });
   // Always this runner's own trade file (never another portfolio's); a missing file is reported, not fatal.
-  const argv = [TRAIN_SCRIPT, '--gun', day, '--cikti', CFG.trainDir, '--islemler', CFG.tradesFile];
+  // --durum/--bar/--kaldirac: step 4 retrains on the last 90 days and compares with this runner's live models (read only).
+  const argv = [TRAIN_SCRIPT, '--gun', day, '--cikti', CFG.trainDir, '--islemler', CFG.tradesFile, '--durum', CFG.state, '--bar', String(CFG.bar), '--kaldirac', String(CFG.lev)];
   const p = spawn(process.execPath, argv, { cwd: DIR, stdio: ['ignore', 'ignore', 'pipe'] });
   let errTxt = ''; p.stderr.on('data', (b) => { errTxt = (errTxt + b).slice(-500); });
-  const kill = setTimeout(() => p.kill('SIGKILL'), 10 * 60e3);
+  const kill = setTimeout(() => p.kill('SIGKILL'), 25 * 60e3);   // step 4 runs three walk-forwards
   p.on('close', (code) => {
     clearTimeout(kill); trainBusy = false;
     const ok = code === 0;
@@ -842,7 +856,7 @@ function snapshot() {
     portfolio: { equity: e, pnl: e - P.start, maxDD: P.maxDD, halt: P.halt, today: (e - P.dayStart) / P.dayStart },
     bar: TF_OF_BAR[CFG.bar], lev: CFG.lev, feed: feedName, eco: CFG.eco, venue: CFG.venue,
     calendar: { active: calendarBlock(), next: nextEvent() && { at: new Date(nextEvent().t).toISOString(), title: nextEvent().title }, loaded: cal.ok, ageMin: cal.fetchedAt ? Math.round((Date.now() - cal.fetchedAt) / 60000) : null },
-    fng: mkt.fng, counters: P.counters, readiness: readiness(),
+    fng: mkt.fng, macro: macroNow() && E.macroText(macroNow()), counters: P.counters, readiness: readiness(),
     symbols: CFG.symbols.map((s) => { const c = C[s], a = c.acct; return {
       symbol: s, price: c.q.bid != null ? (c.q.bid + c.q.ask) / 2 : null, dataAgeSec: c.q.t ? Math.round((Date.now() - c.q.t) / 1000) : null,
       equity: E.equity(a), trades: a.trades, funding: c.funding ?? null, bars: c.closes.length,
@@ -900,7 +914,7 @@ if (CFG.port > 0 && !args['telegram-setup']) {
         '<body style="font:14px/1.5 system-ui;margin:16px auto;max-width:760px;padding:0 12px;background:#0e1316;color:#e6edef"><style>td,th{padding:5px 4px;border-bottom:1px solid #26343a;text-align:right}td:first-child,th:first-child{text-align:left}th{color:#8a9aa1;font-weight:500}a{color:#5cc8ff}</style>' +
         '<h1 style="font-size:20px">metyu · portföy · sanal para' + (s.venue === 'hyperliquid' ? ' · Hyperliquid kuralları' : '') + '</h1>' +
         '<p>Portföy: <b>' + esc(money(p.equity)) + '</b> · K/Z ' + esc((p.pnl >= 0 ? '+' : '') + money(p.pnl)) + ' · bugün ' + esc(pctS(p.today)) + ' · maks. düşüş ' + esc(pctS(p.maxDD)) + (p.halt ? ' · <b style="color:#ff6b6b">DURDU: ' + esc(p.halt) + '</b>' : '') + '</p>' +
-        '<p>Ekonomi takvimi: ' + (s.calendar.active ? '<b style="color:#f2b84b">şu an yeni pozisyon yok — ' + esc(s.calendar.active) + '</b>' : s.calendar.next ? 'sıradaki ' + esc(s.calendar.next.title) + ' · ' + esc(ts(Date.parse(s.calendar.next.at))) : (s.calendar.loaded ? 'bu hafta kalan yüksek etkili veri yok' : 'yüklenemedi')) + ' · korku-açgözlülük: ' + (s.fng ?? '–') + ' · kaynak: ' + esc(s.feed || 'bağlanıyor') + '</p>' +
+        '<p>Ekonomi takvimi: ' + (s.calendar.active ? '<b style="color:#f2b84b">şu an yeni pozisyon yok — ' + esc(s.calendar.active) + '</b>' : s.calendar.next ? 'sıradaki ' + esc(s.calendar.next.title) + ' · ' + esc(ts(Date.parse(s.calendar.next.at))) : (s.calendar.loaded ? 'bu hafta kalan yüksek etkili veri yok' : 'yüklenemedi')) + ' · korku-açgözlülük: ' + (s.fng ?? '–') + ' · küresel risk iştahı: ' + esc(s.macro || '–') + ' · kaynak: ' + esc(s.feed || 'bağlanıyor') + '</p>' +
         '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><tr><th>Sembol</th><th>Fiyat</th><th>Alt hesap</th><th>Pozisyon</th><th>Model</th></tr>' +
         s.symbols.map((x) => '<tr><td>' + esc(short(x.symbol)) + '</td><td>' + (x.price ? esc(E.num(x.price, 2)) : '–') + '</td><td>' + esc(money(x.equity)) + '</td><td>' +
           (x.position ? esc(x.position.side + ' · stop ' + E.num(x.position.stop, 2)) : '–') + '</td><td style="text-align:left">' + esc(x.model || 'öğreniyor…') + (x.lastVeto ? '<br><small style="color:#f2b84b">' + esc(x.lastVeto) + '</small>' : '') + '</td></tr>').join('') +
@@ -923,9 +937,9 @@ out('metyu runner başladı · ' + CFG.symbols.join(', ') + ' · ' + TF_OF_BAR[C
 // Exchange rules on every sub-account, saved or new (a saved account keeps its open position as it was).
 for (const s of CFG.symbols) if (CFG.venue === 'binance') { C[s].acct.venue = null; C[s].acct.fee = 0.0005; } else E.setVenue(C[s].acct, CFG.venue, s);
 out('Emir kuralları: ' + (CFG.venue === 'hyperliquid' ? 'Hyperliquid (ücret %0,045, adım ve 10 $ alt sınır, önce onun defteri ve fonlaması)' : 'genel (Binance)') + ' · sanal para, emir gönderilmez');
-connect(0); CFG.symbols.forEach((s) => seed(C[s])); pollFunding(); pollFng(); pollCalendar(); pollDepth();
+connect(0); CFG.symbols.forEach((s) => seed(C[s])); pollFunding(); pollFng(); pollMacro(); pollCalendar(); pollDepth();
 setInterval(pollDepth, CFG.eco ? 120000 : 30000);
-setInterval(pollFunding, CFG.eco ? 300000 : 60000); setInterval(pollFng, 30 * 60000); setInterval(pollCalendar, 3 * 3600e3);
+setInterval(pollFunding, CFG.eco ? 300000 : 60000); setInterval(pollFng, 30 * 60000); setInterval(pollMacro, 3 * 3600e3); setInterval(pollCalendar, 3 * 3600e3);
 setTimeout(liveCheck, 3000); setInterval(liveCheck, 20000);
 setInterval(reportCheck, 10 * 60000); setTimeout(reportCheck, 5000);
 setInterval(trainCheck, 5 * 60000); setTimeout(trainCheck, 60000);
